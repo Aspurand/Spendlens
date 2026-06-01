@@ -8097,7 +8097,12 @@ function savePayment(cardId,source,amount=null,date=null){
   if(!exists){
     const sourceAccountId = (source === 'manual' || source === 'sage') ? getDefaultCashAccountId() : null;
     cardPayments[cardId].unshift({id:crypto.randomUUID(),date:payDate,amount:payAmt,source,sourceAccountId});
-    if(cardPayments[cardId].length>20)cardPayments[cardId].pop();
+    // Queue the popped row's id for cloud delete so the cap propagates;
+    // otherwise the cloud row lingers forever and storage grows unbounded.
+    if(cardPayments[cardId].length>20){
+      const popped=cardPayments[cardId].pop();
+      if(popped?.id)cloudDeletes.card_payments.push(popped.id);
+    }
     if(sourceAccountId) adjustAccountBalance(sourceAccountId, -payAmt);
     prunePayments();saveToStorage();showSyncBar('success','✅',`Payment of <strong>${fmtMoney(payAmt)}</strong> recorded`);
   }
@@ -8862,7 +8867,12 @@ function saveManualPayment() {
   const exists = cardPayments[cardId].some(p => p.date === date && Math.abs(p.amount - amount) < 0.01);
   if (!exists) {
     cardPayments[cardId].unshift({ id: crypto.randomUUID(), date, amount, source: 'manual', note, sourceAccountId });
-    if (cardPayments[cardId].length > 50) cardPayments[cardId].pop();
+    // Queue the popped row's id for cloud delete so the cap propagates;
+    // otherwise the cloud row lingers forever and storage grows unbounded.
+    if (cardPayments[cardId].length > 50) {
+      const popped = cardPayments[cardId].pop();
+      if (popped?.id) cloudDeletes.card_payments.push(popped.id);
+    }
     // Deduct from the source account so its balance stays in sync.
     if (sourceAccountId) adjustAccountBalance(sourceAccountId, -amount);
   }
