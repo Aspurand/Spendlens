@@ -5674,6 +5674,13 @@ async function sbSelect(table, qs = 'select=*') {
   return sbFetch(`${table}?${qs}`);
 }
 
+async function sbRpc(fnName, args) {
+  return sbFetch('rpc/' + fnName, {
+    method: 'POST',
+    body: JSON.stringify(args || {}),
+  });
+}
+
 async function flushToCloud() {
   if (!currentUserId) { console.log('[flush] aborted: no user'); return; }
   const uid = currentUserId;
@@ -8090,7 +8097,8 @@ function saveIncome(){
 function deleteIncome(id){
   const removed = incomeEntries.find(e => e.id === id);
   // Reverse the destination-account credit, but only for one-time entries
-  // (recurring entries don't credit on save — see saveIncome / applyOneSchedule).
+  // (recurring entries don't credit on save — auto-applied salary rows
+  // are created by the apply_schedule RPC, which posts them as frequency='once').
   if (removed?.destinationAccountId && removed.frequency === 'once') {
     adjustAccountBalance(removed.destinationAccountId, -Number(removed.amount || 0));
   }
@@ -11942,138 +11950,160 @@ function deleteSchedule(id) {
 }
 
 // ─── Auto-apply runner ────────────────────────────────────────────────
-// Run after loadFromCloud. For every active+autoApply schedule, if the
-// current period (YYYY-MM in Pacific time) is past last_applied_period
-// and today's day-of-month >= the schedule's day, apply it.
-function applyAutoSchedules() {
+// For every active+autoApply schedule whose due date has arrived,
+// call the apply_schedule RPC. The RPC wraps all side effects
+// (balance_adjustments + card_balances + income_entries / card_payments
+// + last_applied_period) in one Postgres transaction, gated on a unique
+// (schedule_id, period_key) insert into schedule_applies. That makes
+// the apply atomic and idempotent — concurrent tabs, retries, and
+// closed-tab races all converge on "exactly once per period."
+let _autoApplyInFlight = false;
+
+async function applyAutoSchedules() {
   if (!scheduledMovements || scheduledMovements.length === 0) return;
-  const now = new Date();
-  const monthKey = 'm:' + new Intl.DateTimeFormat('en-CA', {
-    year: 'numeric', month: '2-digit', timeZone: 'America/Los_Angeles',
-  }).format(now); // 'm:YYYY-MM'
-  const todayDay = parseInt(
-    new Intl.DateTimeFormat('en-CA', { day: 'numeric', timeZone: 'America/Los_Angeles' }).format(now),
-    10,
-  );
-  // Days in the current Pacific-time month — used to clamp dayOfMonth=31
-  // schedules into shorter months (Feb 28/29, Apr 30, etc.) so they still
-  // fire on the last day instead of being silently skipped.
-  const daysInThisMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  if (_autoApplyInFlight) return;
+  if (!currentUserId) return; // RPC requires auth
+  _autoApplyInFlight = true;
+  try {
+    const now = new Date();
+    const monthKey = 'm:' + new Intl.DateTimeFormat('en-CA', {
+      year: 'numeric', month: '2-digit', timeZone: 'America/Los_Angeles',
+    }).format(now);
+    const todayDay = parseInt(
+      new Intl.DateTimeFormat('en-CA', { day: 'numeric', timeZone: 'America/Los_Angeles' }).format(now),
+      10,
+    );
+    // Days in the current Pacific-time month — used to clamp dayOfMonth=31
+    // schedules into shorter months (Feb 28/29, Apr 30, etc.) so they still
+    // fire on the last day instead of being silently skipped.
+    const daysInThisMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
 
-  // Day-of-week + week period key in Pacific time. The week key anchors
-  // to the most recent Sunday so all days Sun–Sat in the same week share
-  // the same key — fires once per week, not once per matching day.
-  // Use Intl with the Pacific timezone so the day-of-week comes from
-  // PT regardless of where the user's machine is set (a Sydney-local
-  // tab on a US PT date would otherwise read tomorrow's DOW).
-  const PT_DOW_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-  const ptDowShort = new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone: 'America/Los_Angeles' }).format(now);
-  const todayDow = PT_DOW_MAP[ptDowShort] ?? 0;
-  // Most recent Sunday's PT date string — the period key.
-  const ptToday = new Date(ptDateStr() + 'T12:00:00');
-  const weekAnchor = new Date(ptToday);
-  weekAnchor.setDate(weekAnchor.getDate() - todayDow);
-  const weekKey = 'w:' + ptDateStr(weekAnchor);
+    // Day-of-week + week period key in Pacific time. The week key anchors
+    // to the most recent Sunday so all days Sun–Sat in the same week share
+    // the same key — fires once per week, not once per matching day.
+    const PT_DOW_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const ptDowShort = new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone: 'America/Los_Angeles' }).format(now);
+    const todayDow = PT_DOW_MAP[ptDowShort] ?? 0;
+    const ptToday = new Date(ptDateStr() + 'T12:00:00');
+    const weekAnchor = new Date(ptToday);
+    weekAnchor.setDate(weekAnchor.getDate() - todayDow);
+    const weekSunStr = ptDateStr(weekAnchor);
+    const weekKey = 'w:' + weekSunStr;
 
-  let appliedCount = 0;
-  for (const s of scheduledMovements) {
-    if (!s.active || !s.autoApply) continue;
-    const freq = s.frequency || 'monthly';
+    // Build the list of due schedules with their period key + effective date.
+    const due = [];
+    for (const s of scheduledMovements) {
+      if (!s.active || !s.autoApply) continue;
+      const freq = s.frequency || 'monthly';
+      let periodKey, dateStr;
+      if (freq === 'weekly') {
+        periodKey = weekKey;
+        const targetDow = (s.dayOfWeek == null) ? 4 : Number(s.dayOfWeek);
+        if (todayDow < targetDow) continue;
+        // Stamp the row with this week's *target* day-of-week, not the day
+        // the user happened to open the app, so totals roll up to the right
+        // week regardless of when the apply ran.
+        const sun = new Date(weekSunStr + 'T12:00:00');
+        sun.setDate(sun.getDate() + targetDow);
+        dateStr = ptDateStr(sun);
+      } else {
+        periodKey = monthKey;
+        const day = Math.min(s.dayOfMonth || 1, daysInThisMonth);
+        if (todayDay < day) continue;
+        const yyyymm = monthKey.replace(/^m:/, '');
+        dateStr = `${yyyymm}-${String(day).padStart(2, '0')}`;
+      }
+      // Fast-skip cache. The RPC also gates on schedule_applies, so this
+      // is just to avoid an unnecessary round-trip when we know we'd hit
+      // 'already_applied' anyway.
+      if (s.lastAppliedPeriod && s.lastAppliedPeriod >= periodKey) continue;
+      due.push({ s, periodKey, dateStr });
+    }
 
-    let periodKey, effectiveDay;
-    if (freq === 'weekly') {
-      periodKey = weekKey;
-      const targetDow = (s.dayOfWeek == null) ? 4 : Number(s.dayOfWeek);
-      // Only fire on the configured day of the week (or later in the
-      // same week) — and the per-week dedupe stops a Friday-fire from
-      // re-running on Saturday.
-      if (todayDow < targetDow) continue;
-      effectiveDay = todayDay;
+    if (due.length === 0) return;
+
+    let appliedCount = 0;
+    for (const { s, periodKey, dateStr } of due) {
+      try {
+        const res = await sbRpc('apply_schedule', {
+          p_schedule_id: s.id,
+          p_period_key: periodKey,
+          p_effective_date: dateStr,
+        });
+        const payload = Array.isArray(res) ? res[0] : res;
+        if (!payload) continue;
+        s.lastAppliedPeriod = payload.last_applied_period || periodKey;
+        if (payload.status === 'applied' && payload.effects) {
+          mirrorScheduleEffects(payload.effects);
+          appliedCount++;
+        }
+      } catch (e) {
+        console.warn('[auto-schedule] RPC failed for', s.label, e);
+      }
+    }
+
+    if (appliedCount > 0) {
+      saveToStorage();
+      // The RPC already persisted everything server-side. The flush is
+      // just to push any unrelated in-memory mutations that happened to
+      // queue up while we were applying — no race risk because the apply
+      // side effects landed atomically in the RPC.
+      if (typeof scheduleFlush === 'function') scheduleFlush(0);
+      if (typeof renderAll === 'function') renderAll();
+      if (typeof renderAccountsPage === 'function') renderAccountsPage();
+      showSyncBar('success', '⚙️', `Auto-applied <strong>${appliedCount}</strong> scheduled item${appliedCount === 1 ? '' : 's'}`);
     } else {
-      periodKey = monthKey;
-      effectiveDay = Math.min(s.dayOfMonth || 1, daysInThisMonth);
-      if (todayDay < effectiveDay) continue;
+      // Cache-only updates (everything was 'already_applied') still need
+      // saveToStorage so the local lastAppliedPeriod sticks across reloads.
+      saveToStorage();
     }
-
-    if (s.lastAppliedPeriod && s.lastAppliedPeriod >= periodKey) continue;
-
-    try {
-      applyOneSchedule(s, periodKey, effectiveDay);
-      s.lastAppliedPeriod = periodKey;
-      appliedCount++;
-    } catch (e) {
-      console.warn('[auto-schedule] failed to apply', s.label, e);
-    }
-  }
-
-  if (appliedCount > 0) {
-    saveToStorage();
-    // Force-flush the new lastAppliedPeriod values to cloud immediately
-    // (instead of riding the 1.5s scheduleFlush debounce). Otherwise a
-    // user who reloads within the debounce window would re-pull the old
-    // periods from cloud and applyAutoSchedules would fire again — the
-    // local-period merge in loadFromCloud helps, but only if the local
-    // copy survives. scheduleFlush(0) closes that race.
-    if (typeof scheduleFlush === 'function') scheduleFlush(0);
-    // Refresh the dashboard so newly-credited balances and the cash
-    // cards reflect the auto-applied movements without the user having
-    // to navigate away and back. (renderAll itself calls renderCashTile.)
-    if (typeof renderAll === 'function') renderAll();
-    if (typeof renderAccountsPage === 'function') renderAccountsPage();
-    showSyncBar('success', '⚙️', `Auto-applied <strong>${appliedCount}</strong> scheduled item${appliedCount === 1 ? '' : 's'}`);
+  } finally {
+    _autoApplyInFlight = false;
   }
 }
 
-function applyOneSchedule(s, periodKey, effectiveDay) {
-  // Build a transaction date string for the ledger entry. Monthly: use
-  // the period's YYYY-MM + the (clamped) day. Weekly: stamp the entry
-  // with this week's *target* day-of-week, not the day the user
-  // happened to open the app — opening Friday on a "Wed rent" schedule
-  // should still land the row on Wed of the same week so totals roll
-  // up to the right week / month.
-  let dateStr;
-  if ((s.frequency || 'monthly') === 'weekly') {
-    // periodKey is "w:YYYY-MM-DD" where YYYY-MM-DD is this week's Sun.
-    const weekSun = periodKey.replace(/^w:/, '');
-    const targetDow = (s.dayOfWeek == null) ? 4 : Number(s.dayOfWeek);
-    const sun = new Date(weekSun + 'T12:00:00');
-    sun.setDate(sun.getDate() + targetDow);
-    dateStr = ptDateStr(sun);
-  } else {
-    const day = effectiveDay || s.dayOfMonth || 1;
-    const yyyymm = periodKey.replace(/^m:/, '');
-    dateStr = `${yyyymm}-${String(day).padStart(2, '0')}`;
+// Mirror the RPC's `effects` payload into local in-memory state. The DB
+// is now the source of truth — this just keeps the UI consistent until
+// the next loadFromCloud.
+function mirrorScheduleEffects(effects) {
+  if (!effects) return;
+  // balance_adjustments: append to the local audit log.
+  for (const a of (effects.balance_adjustments || [])) {
+    balanceAdjustments.unshift({
+      id: a.id, accountId: a.account_id, direction: a.direction,
+      amount: Number(a.amount), category: a.category, note: a.note,
+      adjustedAt: a.adjusted_at,
+      createdAt: new Date().toISOString(),
+    });
   }
-  if (s.kind === 'transfer') {
-    if (s.sourceAccountId) adjustAccountBalance(s.sourceAccountId, -s.amount);
-    if (s.targetAccountId) adjustAccountBalance(s.targetAccountId, +s.amount);
-  } else if (s.kind === 'outflow') {
-    if (s.sourceAccountId) adjustAccountBalance(s.sourceAccountId, -s.amount);
-  } else if (s.kind === 'card_payment') {
-    if (s.sourceAccountId) adjustAccountBalance(s.sourceAccountId, -s.amount);
-    if (s.cardId) {
-      if (!cardPayments) cardPayments = {};
-      if (!cardPayments[s.cardId]) cardPayments[s.cardId] = [];
-      cardPayments[s.cardId].unshift({
-        id: crypto.randomUUID(), date: dateStr, amount: s.amount,
-        source: 'auto', note: s.label, sourceAccountId: s.sourceAccountId,
-      });
-    }
-  } else if (s.kind === 'income') {
-    if (s.targetAccountId) adjustAccountBalance(s.targetAccountId, +s.amount);
+  // card_balances: overwrite statementBalance + lastUpdated, preserve
+  // apr/minPay (the RPC doesn't touch those).
+  for (const b of (effects.card_balances || [])) {
+    const prev = cardBalances[b.card_id] || { apr: 0, minPay: 0 };
+    cardBalances[b.card_id] = {
+      apr: prev.apr || 0,
+      minPay: prev.minPay || 0,
+      statementBalance: Number(b.statement_balance),
+      lastUpdated: b.last_updated,
+    };
+  }
+  if (effects.income_entry) {
+    const i = effects.income_entry;
     incomeEntries.push({
-      id: crypto.randomUUID(),
-      amount: s.amount,
-      // Default scheduled income to 'salary' — most common case. Past
-      // entries created with 'other' get retagged on load by
-      // _migrateScheduledIncomeSource() when they match a live schedule.
-      source: 'salary',
-      date: dateStr,
-      note: s.label,
-      frequency: 'once',
-      recurring: false,
-      payDay: 0,
-      destinationAccountId: s.targetAccountId,
+      id: i.id, amount: Number(i.amount), source: i.source, date: i.date,
+      note: i.note, frequency: i.frequency, recurring: !!i.recurring,
+      payDay: Number(i.pay_day) || 0,
+      destinationAccountId: i.destination_account_id || null,
+    });
+  }
+  if (effects.card_payment) {
+    const p = effects.card_payment;
+    if (!cardPayments) cardPayments = {};
+    if (!cardPayments[p.card_id]) cardPayments[p.card_id] = [];
+    cardPayments[p.card_id].unshift({
+      id: p.id, date: p.date, amount: Number(p.amount),
+      source: p.source, note: p.note,
+      sourceAccountId: p.source_account_id || null,
     });
   }
 }
