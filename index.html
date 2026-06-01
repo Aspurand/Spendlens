@@ -4759,6 +4759,13 @@ function msUntilNextPacificMidnight() {
   const secs = ((24 - h) * 3600 - m * 60 - s) % 86400;
   return (secs || 86400) * 1000;
 }
+
+// HTML-escape a value for safe interpolation into innerHTML or
+// double-quoted attribute contexts. Null/undefined/false collapse to ''.
+function escapeHtml(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
 let currentUserId = null;
 
 // ============================================================
@@ -6714,7 +6721,7 @@ function openReassignModal(txId) {
         <button class="modal-close" onclick="document.getElementById('reassignOverlay').remove()">✕</button>
       </div>
       <div style="font-size:13px;color:var(--text-dim);margin-bottom:16px">
-        <strong style="color:var(--text)">${tx.merchant}</strong> — ${fmtMoney(tx.amount)}<br>
+        <strong style="color:var(--text)">${escapeHtml(tx.merchant)}</strong> — ${fmtMoney(tx.amount)}<br>
         Currently: <span style="color:var(--accent)">${CATEGORIES.find(c=>c.id===tx.category)?.icon} ${CATEGORIES.find(c=>c.id===tx.category)?.name||'Other'}</span>
       </div>
       <div class="form-label">Change Category</div>
@@ -6725,7 +6732,7 @@ function openReassignModal(txId) {
           </button>`).join('')}
       </div>
       <button class="submit-btn danger" style="font-size:14px;padding:12px" onclick="deleteTransaction('${txId}')">🗑️ Delete Transaction</button>
-      <div style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:10px">Category changes are remembered for future "${tx.merchant.split(' ')[0]}" transactions</div>
+      <div style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:10px">Category changes are remembered for future "${escapeHtml(tx.merchant.split(' ')[0])}" transactions</div>
     </div>`;
   document.body.appendChild(overlay);
 }
@@ -7528,7 +7535,7 @@ function renderTransactions(f) {
       return `<div class="tx-item ${tx.source==='gmail'?'gmail-sourced':''}" onclick="openReassignModal('${tx.id}')">
         <div class="tx-icon" style="background:${cat.color}22">${cat.icon}</div>
         <div class="tx-details">
-          <div class="tx-merchant">${tx.merchant}</div>
+          <div class="tx-merchant">${escapeHtml(tx.merchant)}</div>
           <div class="tx-meta">
             <span class="tx-card-dot" style="background:${card?.color||'#666'}"></span>
             ${card?.name||'Unknown'} •••• ${card?.last4||'????'}
@@ -7567,8 +7574,8 @@ function renderInsights(f) {
   c.innerHTML = `
     <div class="insight-card"><div class="insight-title">Average Per Transaction</div><div class="insight-value">${fmtMoney(avg)}</div><div class="insight-note">Across ${f.length} transactions</div></div>
     <div class="insight-card"><div class="insight-title">Daily Average</div><div class="insight-value">${fmtMoney((total/daysInMonth))}</div><div class="insight-note">Based on ${daysInMonth} days</div></div>
-    <div class="insight-card"><div class="insight-title">Largest Transaction</div><div class="insight-value">${fmtMoney(max)}</div><div class="insight-note">${maxTx?maxTx.merchant:'N/A'}</div></div>
-    <div class="insight-card"><div class="insight-title">Top Merchant</div><div class="insight-value">${topM?topM[0]:'N/A'}</div><div class="insight-note">${topM?fmtMoney(topM[1])+' total':''}</div></div>
+    <div class="insight-card"><div class="insight-title">Largest Transaction</div><div class="insight-value">${fmtMoney(max)}</div><div class="insight-note">${maxTx?escapeHtml(maxTx.merchant):'N/A'}</div></div>
+    <div class="insight-card"><div class="insight-title">Top Merchant</div><div class="insight-value">${topM?escapeHtml(topM[0]):'N/A'}</div><div class="insight-note">${topM?fmtMoney(topM[1])+' total':''}</div></div>
     ${gmailCount>0?`<div class="insight-card"><div class="insight-title">📧 Auto-Imported from Gmail</div><div class="insight-value">${gmailCount}</div><div class="insight-note">of ${f.length} total transactions this month</div></div>`:''}`;
   const pCtx = document.getElementById('pieChart').getContext('2d');
   if (pieChart) pieChart.destroy();
@@ -7822,10 +7829,6 @@ function renderGuiltFreeWalletModal() {
       '</div>';
     list.appendChild(row);
   }
-}
-
-function escapeHtml(s) {
-  return String(s || '').replace(/[<>&"']/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
 function promptSpendGuiltFree() {
@@ -9477,10 +9480,6 @@ function sageCommitTransaction(p) {
   sageAppendMsg('assistant', `✓ Saved: ${fmtMoney(tx.amount)} at ${tx.merchant} on ${tx.date}.`);
 }
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
 // ─── Delete transaction via Sage ─────────────────────────────
 // Heuristic: a delete intent message says "delete/remove/undo" plus some
 // hint (merchant, $amount, "yesterday", "last", etc.). We ask Claude to
@@ -10783,10 +10782,6 @@ init();
         <div class="bold-hero-chip-amt">${escapeHtml(c.amt)}</div>
       </div>
     `).join('');
-  }
-
-  function escapeHtml(s) {
-    return (s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
 
   function boldUpdate() {
