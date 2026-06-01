@@ -6754,7 +6754,7 @@ function autoPostSubscriptions() {
   if (posted > 0) {
     saveToStorage();
     renderAll();
-    showSyncBar('success', '🔄', `<strong>${posted}</strong> subscription${posted > 1 ? 's' : ''} auto-posted`);
+    showSyncBarHtml('success', '🔄', `<strong>${posted}</strong> subscription${posted > 1 ? 's' : ''} auto-posted`);
   }
 }
 function openReassignModal(txId) {
@@ -6854,11 +6854,24 @@ function updateSyncButton(state) {
   }
 }
 
-function showSyncBar(type, icon, msg) {
+// showSyncBar — DEFAULT: treats `text` as plain text (textContent). Safe for
+// arbitrary interpolations of error.message / PostgREST error bodies / any
+// user-controlled string. No escapeHtml() needed at the call site.
+function showSyncBar(type, icon, text) {
   const bar = document.getElementById('syncBar');
   bar.className = `sync-bar visible ${type}`;
   document.getElementById('syncBarIcon').textContent = icon;
-  document.getElementById('syncBarText').innerHTML = msg;
+  document.getElementById('syncBarText').textContent = text;
+  if (type === 'success') setTimeout(hideSyncBar, 5000);
+}
+// showSyncBarHtml — HTML-rendering variant for callers that need <strong>
+// or other markup. Callers MUST escape every dynamic interpolation with
+// escapeHtml(). Use showSyncBar (above) for plain text — it's safer.
+function showSyncBarHtml(type, icon, htmlString) {
+  const bar = document.getElementById('syncBar');
+  bar.className = `sync-bar visible ${type}`;
+  document.getElementById('syncBarIcon').textContent = icon;
+  document.getElementById('syncBarText').innerHTML = htmlString;
   if (type === 'success') setTimeout(hideSyncBar, 5000);
 }
 function hideSyncBar() { document.getElementById('syncBar').classList.remove('visible'); }
@@ -8044,7 +8057,7 @@ function saveNewCard() {
   saveToStorage(); closeModal('addCardModal'); renderAll(); renderSettingsCards();
   if (typeof renderAccountsPage === 'function') renderAccountsPage();
   const icon = newCardType === 'bank' ? '🏦' : newCardType === 'debit' ? '🏧' : '💳';
-  showSyncBar('success',icon,`<strong>${escapeHtml(name)}</strong> added`);
+  showSyncBarHtml('success',icon,`<strong>${escapeHtml(name)}</strong> added`);
 }
 
 /** Open the Add Card modal pre-set to Bank → Checking — used by the
@@ -8138,7 +8151,7 @@ function savePayment(cardId,source,amount=null,date=null){
       if(popped?.id)cloudDeletes.card_payments.push(popped.id);
     }
     if(sourceAccountId) adjustAccountBalance(sourceAccountId, -payAmt);
-    prunePayments();saveToStorage();showSyncBar('success','✅',`Payment of <strong>${fmtMoney(payAmt)}</strong> recorded`);
+    prunePayments();saveToStorage();showSyncBarHtml('success','✅',`Payment of <strong>${fmtMoney(payAmt)}</strong> recorded`);
   }
   document.getElementById('logPaymentOverlay')?.remove();
 }
@@ -8191,7 +8204,7 @@ function saveIncome(){
   if (destinationAccountId && frequency === 'once') adjustAccountBalance(destinationAccountId, +amount);
   saveToStorage(); closeModal('addIncomeModal'); renderFinanceHub();
   if (typeof renderAccountsPage === 'function') renderAccountsPage();
-  showSyncBar('success','💵',`Income of <strong>${fmtMoney(amount, {decimals: 0})}</strong> logged`);
+  showSyncBarHtml('success','💵',`Income of <strong>${fmtMoney(amount, {decimals: 0})}</strong> logged`);
 }
 
 function deleteIncome(id){
@@ -8614,14 +8627,14 @@ function saveGoal(){
   const colors=['#6c5ce7','#00d2a0','#4dabf7','#ffd43b','#ff6b6b','#e64980','#ff922b','#51cf66'];
   if(editId){const g=savingsGoals.find(g=>g.id===editId);if(g){g.name=name;g.target=target;g.savedSoFar=savedSoFar;g.deadline=deadline;g.icon=selectedGoalIcon;}}
   else savingsGoals.push({id:crypto.randomUUID(),name,target,savedSoFar,deadline,icon:selectedGoalIcon,color:colors[savingsGoals.length%colors.length],createdAt:ptDateStr()});
-  saveToStorage();closeModal('addGoalModal');renderGoals();showSyncBar('success','🎯',`Goal <strong>${escapeHtml(name)}</strong> saved`);
+  saveToStorage();closeModal('addGoalModal');renderGoals();showSyncBarHtml('success','🎯',`Goal <strong>${escapeHtml(name)}</strong> saved`);
 }
 function addToGoal(goalId){
   const g=savingsGoals.find(g=>g.id===goalId);if(!g)return;
   const amt=parseFloat(prompt(`Add to "${g.name}" (currently ${fmtMoney((g.savedSoFar||0), {decimals: 0})} saved):`));
   if(!amt||amt<=0)return;
   g.savedSoFar=Math.min((g.savedSoFar||0)+amt,g.target);saveToStorage();renderGoals();
-  showSyncBar('success','💰',`${fmtMoney(amt)} added to <strong>${escapeHtml(g.name)}</strong>`);
+  showSyncBarHtml('success','💰',`${fmtMoney(amt)} added to <strong>${escapeHtml(g.name)}</strong>`);
 }
 function deleteGoal(goalId){if(!confirm('Delete this goal?'))return;cloudDeletes.savings_goals.push(goalId);savingsGoals=savingsGoals.filter(g=>g.id!==goalId);saveToStorage();renderGoals();}
 function renderGoals(){
@@ -8913,7 +8926,7 @@ function saveManualPayment() {
   prunePayments();
   saveToStorage();
   closeModal('addPaymentModal');
-  showSyncBar('success', '✅', `Payment of <strong>${fmtMoney(amount)}</strong> logged`);
+  showSyncBarHtml('success', '✅', `Payment of <strong>${fmtMoney(amount)}</strong> logged`);
   renderPaymentsPage();
   renderFinCardBalances(); // refresh Finance Hub card balances if visible
   if (typeof renderAccountsPage === 'function') renderAccountsPage();
@@ -11811,7 +11824,7 @@ function saveAccountBalance() {
   closeModal('setAccountBalanceModal');
   renderAccountsPage();
   renderCashTile();
-  showSyncBar('success', '🏦', `Balance updated to <strong>${fmtMoney(amt)}</strong>`);
+  showSyncBarHtml('success', '🏦', `Balance updated to <strong>${fmtMoney(amt)}</strong>`);
 }
 
 // ─── Adjust Account Balance (one-off credit/debit) ────────────────────
@@ -11879,7 +11892,7 @@ function saveAdjustAccountBalance() {
   const sign = delta > 0 ? '+' : '−';
   const flavor = delta > 0 ? '💵' : '💸';
   const catLabel = (ADJUSTMENT_CATEGORIES.find(c => c.id === category) || {}).label || 'Other';
-  showSyncBar('success', flavor, `${sign}${fmtMoney(amt)} · ${escapeHtml(catLabel)}${note ? ' · ' + escapeHtml(note) : ''}`);
+  showSyncBarHtml('success', flavor, `${sign}${fmtMoney(amt)} · ${escapeHtml(catLabel)}${note ? ' · ' + escapeHtml(note) : ''}`);
 }
 
 // ─── Schedule modal ───────────────────────────────────────────────────
@@ -12035,7 +12048,7 @@ function saveSchedule() {
   if (autoApply && typeof applyAutoSchedules === 'function') applyAutoSchedules();
   renderAccountsPage();
   renderCashFlowCalendar();
-  showSyncBar('success', '📅', `Schedule <strong>${escapeHtml(label)}</strong> saved`);
+  showSyncBarHtml('success', '📅', `Schedule <strong>${escapeHtml(label)}</strong> saved`);
 }
 
 function deleteSchedule(id) {
@@ -12149,7 +12162,7 @@ function applyAutoSchedules() {
     // to navigate away and back. (renderAll itself calls renderCashTile.)
     if (typeof renderAll === 'function') renderAll();
     if (typeof renderAccountsPage === 'function') renderAccountsPage();
-    showSyncBar('success', '⚙️', `Auto-applied <strong>${appliedCount}</strong> scheduled item${appliedCount === 1 ? '' : 's'}`);
+    showSyncBarHtml('success', '⚙️', `Auto-applied <strong>${appliedCount}</strong> scheduled item${appliedCount === 1 ? '' : 's'}`);
   }
 }
 
@@ -12706,7 +12719,7 @@ function confirmStatementImport() {
   if (typeof renderFinanceHub === 'function') renderFinanceHub();
   if (typeof renderCashFlowCalendar === 'function') renderCashFlowCalendar();
   if (typeof renderAccountsPage === 'function') renderAccountsPage();
-  showSyncBar('success', '✅', `Imported <strong>${selected.length}</strong> transaction${selected.length === 1 ? '' : 's'} from statement`);
+  showSyncBarHtml('success', '✅', `Imported <strong>${selected.length}</strong> transaction${selected.length === 1 ? '' : 's'} from statement`);
   _pendingStatementCandidates = [];
 }
 
