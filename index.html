@@ -5018,6 +5018,10 @@ function loadFromStorage() {
       // Normalize legacy rows: missing `time` would crash same-day sort in getMonthTransactions
       transactions.forEach(tx => { if (!tx.time) tx.time = '12:00'; });
       CARDS = d.cards || [];
+      // Purge the legacy in-memory displayName from older client versions
+      // on every load — defence-in-depth alongside the saveEditCard cleanup
+      // for users who never re-edit a card.
+      for (const c of CARDS) { delete c.displayName; }
       budgets = d.budgets || {};
       subscriptions = d.subscriptions || [];
       nextId = d.nextId || 1;
@@ -6041,17 +6045,18 @@ async function migrateLocalToCloud() {
   // pointed at legacy card ids that no longer exist — the Accounts UI
   // rendered '—' for source/target until the user re-edited each row.
   // Only rewrite when a known mapping exists; orphans are left alone +
-  // logged so we don't accidentally null out a still-valid id.
-  let _warnedOrphan = false;
+  // logged so we don't accidentally null out a still-valid id. Warnings
+  // are unthrottled — orphan volume is low (a handful per affected user)
+  // and a shared throttle here would let one category mask the other.
   (scheduledMovements || []).forEach(s => {
     if (s.sourceAccountId != null && cardMap[s.sourceAccountId]) s.sourceAccountId = cardMap[s.sourceAccountId];
-    else if (s.sourceAccountId != null && !_warnedOrphan) { console.warn('[migrate] orphaned scheduledMovement account ref', s.sourceAccountId); _warnedOrphan = true; }
+    else if (s.sourceAccountId != null) console.warn('[migrate] orphaned scheduledMovement account ref', s.sourceAccountId);
     if (s.targetAccountId != null && cardMap[s.targetAccountId]) s.targetAccountId = cardMap[s.targetAccountId];
     if (s.cardId != null && cardMap[s.cardId]) s.cardId = cardMap[s.cardId];
   });
   (balanceAdjustments || []).forEach(a => {
     if (a.accountId != null && cardMap[a.accountId]) a.accountId = cardMap[a.accountId];
-    else if (a.accountId != null && !_warnedOrphan) { console.warn('[migrate] orphaned balanceAdjustment account ref', a.accountId); _warnedOrphan = true; }
+    else if (a.accountId != null) console.warn('[migrate] orphaned balanceAdjustment account ref', a.accountId);
   });
 
   saveToLocalStorage();
@@ -12094,14 +12099,29 @@ function deleteSchedule(id) {
 // no-ops every auto-apply (paychecks/rent/card-payments never fire). We
 // will re-adopt the RPC when the migration ships.
 //
-// Known race (the RPC was designed to fix this): if the tab closes after
-// side effects run but before the flush stamps last_applied_period to
-// cloud, a subsequent reload sees the local lastAppliedPeriod missing
-// and re-applies. Mitigation: side effects run first, lastAppliedPeriod
-// stamps last; localStorage is updated immediately by saveToStorage so a
-// same-device reload after only-local-save still fast-skips. The
-// surviving cross-device race is a duplicate apply, which is strictly
-// better than today's zero applies.
+// Known race (the RPC was designed to fix this). There are two distinct
+// failure modes worth keeping straight:
+//
+//   1. Single-device mid-apply crash. The local saveToLocalStorage at the
+//      end of the loop persists BOTH the side-effect mutations (balances,
+//      payments, scheduledMovements.lastAppliedPeriod) and the period
+//      stamp atomically. If we crash mid-loop, none of it lands locally,
+//      so on next load we re-apply from scratch — re-apply, not duplicate.
+//      This is fine.
+//
+//   2. Cross-device cloud-flush partial-tier landing. The flush after the
+//      loop writes scheduledMovements in one tier and the resulting
+//      cards/cardPayments/cardBalances in other tiers. If only some of
+//      those tiers land before the network dies (or the tab closes
+//      between tier writes), another device pulling cloud sees a
+//      mismatched snapshot — e.g. balances bumped but
+//      scheduledMovements.lastAppliedPeriod NOT bumped — and re-applies
+//      the side effect on its own loop run, producing a duplicate.
+//
+// The atomic apply_schedule RPC fixes (2) by doing the whole bundle in
+// one server transaction. Until that migration ships, (2) is the
+// surviving exposure — strictly better than the pre-revert state where
+// every auto-apply silently no-op'd, but not zero.
 function applyAutoSchedules() {
   if (!scheduledMovements || scheduledMovements.length === 0) return;
   const now = new Date();
