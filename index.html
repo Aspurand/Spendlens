@@ -686,6 +686,7 @@ body {
   content: ''; position: absolute;
   top: 0; left: 0; width: 3px; height: 100%;
 }
+.card-chip[data-card]::before { background: var(--card-color, var(--accent)); }
 .card-chip[data-card="all"]::before { background: var(--accent); }
 .card-name {
   font-size: 9px; color: var(--text-muted);
@@ -7380,10 +7381,18 @@ function renderCards() {
     const ct = ctx.reduce((s,tx) => s+tx.amount, 0);
     const budget = budgets[card.id];
     const pct = budget ? Math.min((ct/budget)*100, 100) : 0;
-    const barColor = pct >= 100 ? 'var(--red)' : pct >= 80 ? 'var(--amber)' : card.color;
-    h += `<div class="card-chip ${selectedCard===card.id?'active':''}" data-card="${card.id}" onclick="selectCard('${card.id}')" style="--card-color:${card.color}">
-      <style>.card-chip[data-card="${card.id}"]::before{background:${card.color}}</style>
-      <div class="card-name">${card.name}</div><div class="card-last4">•••• ${card.last4}</div>
+    // card.color comes from user input via the Add Card flow — pin it to a
+    // strict CSS hex shape before letting it anywhere near a style attribute.
+    const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(card.color) ? card.color : '#888';
+    const barColor = pct >= 100 ? 'var(--red)' : pct >= 80 ? 'var(--amber)' : safeColor;
+    // card.id is a crypto.randomUUID() at write time, but defend in depth:
+    // only emit it raw inside the data-attribute / onclick if it looks like
+    // a UUID, otherwise drop to a no-op id. The per-card stripe colour is
+    // applied via the --card-color custom property (see card-chip::before
+    // in the stylesheet) so the id never appears inside a <style> block.
+    const safeId = /^[0-9a-fA-F-]{36}$/.test(card.id) ? card.id : '';
+    h += `<div class="card-chip ${selectedCard===card.id?'active':''}" data-card="${escapeHtml(safeId)}" onclick="selectCard('${safeId}')" style="--card-color:${safeColor}">
+      <div class="card-name">${escapeHtml(card.name)}</div><div class="card-last4">•••• ${escapeHtml(card.last4)}</div>
       <div class="card-amount">${fmtMoney(ct)}</div>
       <div class="card-count">${ctx.length} transactions</div>
       ${budget ? `<div class="card-budget-mini"><div class="card-budget-mini-fill" style="width:${pct}%;background:${barColor}"></div></div>` : ''}
@@ -7978,23 +7987,27 @@ function openAddAccountFlow() {
 function openEditCardModal(cardId) {
   const card=CARDS.find(c=>c.id===cardId); if(!card)return;
   document.getElementById('editCardOverlay')?.remove();
+  // card.color is user-supplied (saveNewCard accepts any string the swatch
+  // picker emits, but a forged localStorage row could put anything here).
+  // Pin it to a hex shape before letting it into inline styles.
+  const safeCardColor = /^#[0-9a-fA-F]{3,8}$/.test(card.color) ? card.color : '#888';
   const cardNames=card.issuer&&CARD_DATABASE[card.issuer]?Object.keys(CARD_DATABASE[card.issuer].cards):[];
-  const nameOpts=cardNames.map(n=>`<option value="${n}" ${n===card.name?'selected':''}>${n}</option>`).join('');
+  const nameOpts=cardNames.map(n=>`<option value="${escapeHtml(n)}" ${n===card.name?'selected':''}>${escapeHtml(n)}</option>`).join('');
   const colors=['#006fcf','#d03027','#d71e28','#ff6000','#1a6dcc','#003B70','#BE1E2D','#012169','#6c5ce7','#00d2a0','#e64980','#ff922b','#ffd43b','#51cf66','#868e96'];
   const swatches=colors.map(c=>`<div id="esw-${c.replace('#','')}" onclick="pickEditColor('${c}')" style="width:26px;height:26px;border-radius:6px;background:${c};cursor:pointer;border:2px solid ${c===card.color?'white':'transparent'};flex-shrink:0"></div>`).join('');
   const payments=(cardPayments?.[cardId]||[]).slice(0,3);
-  const pHtml=payments.length?payments.map(p=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:6px 0;border-bottom:1px solid var(--border)"><span style="color:var(--text-dim)">${p.date} ${p.source==='gmail'?'📧':'✏️'}</span><span style="color:var(--green);font-family:'JetBrains Mono',monospace;font-weight:600">+${fmtMoney(p.amount)}</span></div>`).join(''):'<div style="font-size:12px;color:var(--text-muted);padding:8px 0">No payments logged</div>';
+  const pHtml=payments.length?payments.map(p=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:6px 0;border-bottom:1px solid var(--border)"><span style="color:var(--text-dim)">${escapeHtml(p.date)} ${p.source==='gmail'?'📧':'✏️'}</span><span style="color:var(--green);font-family:'JetBrains Mono',monospace;font-weight:600">+${fmtMoney(p.amount)}</span></div>`).join(''):'<div style="font-size:12px;color:var(--text-muted);padding:8px 0">No payments logged</div>';
   const overlay=document.createElement('div');
   overlay.className='modal-overlay open'; overlay.id='editCardOverlay';
   overlay.onclick=(e)=>{if(e.target===overlay)overlay.remove();};
   overlay.innerHTML=`<div class="modal" style="padding-bottom:calc(20px + 80px + var(--safe-bottom))">
     <div class="modal-top"><h2>Edit Card</h2><button class="modal-close" onclick="document.getElementById('editCardOverlay').remove()">✕</button></div>
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px"><div style="width:5px;height:44px;border-radius:3px;background:${card.color};flex-shrink:0"></div><div><div style="font-size:15px;font-weight:700">${card.name}</div><div style="font-size:12px;color:var(--text-dim)">•••• ${card.last4} · ${card.type||'credit'}</div></div></div>
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px"><div style="width:5px;height:44px;border-radius:3px;background:${safeCardColor};flex-shrink:0"></div><div><div style="font-size:15px;font-weight:700">${escapeHtml(card.name)}</div><div style="font-size:12px;color:var(--text-dim)">•••• ${escapeHtml(card.last4)} · ${escapeHtml(card.type||'credit')}</div></div></div>
     ${cardNames.length?`<div class="form-group"><label class="form-label">Card Product</label><select class="form-input" id="editCardName" onchange="refreshEditRewards('${cardId}')">${nameOpts}<option value="">Other</option></select></div>`:''}
-    <div class="form-group"><label class="form-label">Display Name (override)</label><input type="text" class="form-input" id="editCardDisplayName" value="${card.displayName||''}" placeholder="Custom name"></div>
+    <div class="form-group"><label class="form-label">Display Name (override)</label><input type="text" class="form-input" id="editCardDisplayName" value="${escapeHtml(card.displayName ?? '')}" placeholder="Custom name"></div>
     <div class="form-row">
-      <div class="form-group"><label class="form-label">Credit Limit ($)</label><input type="number" class="form-input" id="editCardLimit" value="${card.creditLimit||''}" placeholder="10000" inputmode="decimal"></div>
-      <div class="form-group"><label class="form-label">Payment Due Day</label><input type="number" class="form-input" id="editCardPayDay" value="${card.payDay||''}" placeholder="25" min="1" max="31" inputmode="numeric"></div>
+      <div class="form-group"><label class="form-label">Credit Limit ($)</label><input type="number" class="form-input" id="editCardLimit" value="${escapeHtml(card.creditLimit ?? '')}" placeholder="10000" inputmode="decimal"></div>
+      <div class="form-group"><label class="form-label">Payment Due Day</label><input type="number" class="form-input" id="editCardPayDay" value="${escapeHtml(card.payDay ?? '')}" placeholder="25" min="1" max="31" inputmode="numeric"></div>
     </div>
     <div class="form-group"><label class="form-label">Color</label><div style="display:flex;gap:5px;flex-wrap:wrap">${swatches}</div></div>
     <div id="editCardRewards" style="font-size:13px;color:var(--text-dim);margin-bottom:14px">${getCardRewardsHTML(card)}</div>
