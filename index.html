@@ -6008,6 +6008,24 @@ async function migrateLocalToCloud() {
   });
   budgets = newBudgets;
 
+  // Remap account FKs on scheduled movements + balance adjustments. These
+  // got skipped in the original migration, so on first cloud sign-in they
+  // pointed at legacy card ids that no longer exist — the Accounts UI
+  // rendered '—' for source/target until the user re-edited each row.
+  // Only rewrite when a known mapping exists; orphans are left alone +
+  // logged so we don't accidentally null out a still-valid id.
+  let _warnedOrphan = false;
+  (scheduledMovements || []).forEach(s => {
+    if (s.sourceAccountId != null && cardMap[s.sourceAccountId]) s.sourceAccountId = cardMap[s.sourceAccountId];
+    else if (s.sourceAccountId != null && !_warnedOrphan) { console.warn('[migrate] orphaned scheduledMovement account ref', s.sourceAccountId); _warnedOrphan = true; }
+    if (s.targetAccountId != null && cardMap[s.targetAccountId]) s.targetAccountId = cardMap[s.targetAccountId];
+    if (s.cardId != null && cardMap[s.cardId]) s.cardId = cardMap[s.cardId];
+  });
+  (balanceAdjustments || []).forEach(a => {
+    if (a.accountId != null && cardMap[a.accountId]) a.accountId = cardMap[a.accountId];
+    else if (a.accountId != null && !_warnedOrphan) { console.warn('[migrate] orphaned balanceAdjustment account ref', a.accountId); _warnedOrphan = true; }
+  });
+
   saveToLocalStorage();
   await flushToCloud();
 }
