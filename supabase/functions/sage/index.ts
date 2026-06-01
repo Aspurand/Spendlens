@@ -275,7 +275,8 @@ Deno.serve(async (req) => {
   //    oversized bodies before we even parse them. We require the header
   //    to be present so we don't have to stream-count bytes.
   const contentLength = req.headers.get("content-length");
-  if (!contentLength || Number(contentLength) > MAX_BODY_BYTES) {
+  const declaredBytes = Number(contentLength);
+  if (!contentLength || !Number.isFinite(declaredBytes) || declaredBytes <= 0 || declaredBytes > MAX_BODY_BYTES) {
     return errJson(413, "payload_too_large");
   }
 
@@ -371,10 +372,28 @@ Deno.serve(async (req) => {
     }
     return errJson(400, "invalid message content");
   }
+  // Anthropic requires messages[0].role === 'user' and strictly alternating
+  // roles. Validate up-front so a buggy client gets a clear 400 instead of
+  // an opaque Anthropic-side rejection (or worse, broken truncation later).
+  if (body.messages[0].role !== "user") {
+    return errJson(400, "messages must start with a user message");
+  }
+  for (let i = 1; i < body.messages.length; i++) {
+    if (body.messages[i].role === body.messages[i - 1].role) {
+      return errJson(400, "messages must alternate user/assistant roles");
+    }
+  }
   let messages = body.messages as any[];
   if (messages.length > MAX_MESSAGES) {
     console.warn("[sage] messages length clamped:", messages.length, "->", MAX_MESSAGES);
     messages = messages.slice(messages.length - MAX_MESSAGES);
+    // Truncation can leave an assistant message at index 0 (Anthropic rejects
+    // that). Drop leading assistant turns until messages[0] is a user turn
+    // (or the array is exhausted — caller sent only assistant turns somehow).
+    while (messages.length > 0 && messages[0].role !== "user") {
+      messages.shift();
+    }
+    if (messages.length === 0) return errJson(400, "no valid user message");
   }
   // Truncate oldest until under the JSON-size cap. Keep at least one
   // message — that's the latest user turn and we need to forward something.
@@ -382,6 +401,12 @@ Deno.serve(async (req) => {
     console.warn("[sage] messages JSON size over cap, dropping oldest");
     messages = messages.slice(1);
   }
+  // Same parity guard after the byte-cap loop: dropping the oldest can
+  // expose a leading assistant turn.
+  while (messages.length > 0 && messages[0].role !== "user") {
+    messages.shift();
+  }
+  if (messages.length === 0) return errJson(400, "no valid user message");
 
   // Validate optional pass-through keys.
   const output_config = body.output_config; // SDK validates the shape upstream
