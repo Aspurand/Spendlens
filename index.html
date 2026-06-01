@@ -12,10 +12,17 @@
 <meta name="theme-color" content="#F6F2EA">
 <title>SpendLens</title>
 <script>
-// Mobile debug overlay — activate with ?debug=1 in URL.
-// Captures console.log / console.error and shows them in a scrollable panel.
+// Mobile debug overlay — activate with ?debug=1 in URL, but only when running
+// on localhost OR when the opt-in flag (localStorage.spendlens_debug='1') is
+// set. This blocks phishing-style links like https://<app>?debug=1 from
+// surfacing PII (email subjects, PostgREST errors, stack traces) on a
+// victim's screen. The Settings → version-line long-press flips the flag.
 (function(){
-  if (!/[?&]debug=1/.test(location.search)) return;
+  const wantsDebug = (new URLSearchParams(location.search).get('debug') === '1');
+  if (!wantsDebug) return;
+  const isLocal = (location.hostname === 'localhost' || location.hostname === '127.0.0.1');
+  const optedIn = (function(){ try { return localStorage.getItem('spendlens_debug') === '1'; } catch { return false; } })();
+  if (!isLocal && !optedIn) return;
   const panel = document.createElement('div');
   panel.id = '__debug_panel__';
   panel.style.cssText = 'position:fixed;bottom:0;left:0;right:0;z-index:2147483647;'
@@ -686,6 +693,7 @@ body {
   content: ''; position: absolute;
   top: 0; left: 0; width: 3px; height: 100%;
 }
+.card-chip[data-card]::before { background: var(--card-color, var(--accent)); }
 .card-chip[data-card="all"]::before { background: var(--accent); }
 .card-name {
   font-size: 9px; color: var(--text-muted);
@@ -4039,7 +4047,7 @@ select.form-input {
     <div><div class="setting-label" style="color:var(--red)">Clear All Data</div><div class="setting-desc">Remove all transactions</div></div>
     <div class="setting-arrow">›</div>
   </div>
-  <div class="app-version">SpendLens v4.0 · Smart Budget Edition<br>Built for Aditya</div>
+  <div class="app-version" id="appVersionLine" onpointerdown="startDebugFlagPress(event)" onpointerup="cancelDebugFlagPress()" onpointercancel="cancelDebugFlagPress()" onpointerleave="cancelDebugFlagPress()">SpendLens v4.0 · Smart Budget Edition<br>Built for Aditya</div>
 </div>
 </div>
 
@@ -4759,6 +4767,13 @@ function msUntilNextPacificMidnight() {
   const secs = ((24 - h) * 3600 - m * 60 - s) % 86400;
   return (secs || 86400) * 1000;
 }
+
+// HTML-escape a value for safe interpolation into innerHTML or
+// double-quoted attribute contexts. Null/undefined/false collapse to ''.
+function escapeHtml(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
 let currentUserId = null;
 
 // ============================================================
@@ -5003,6 +5018,10 @@ function loadFromStorage() {
       // Normalize legacy rows: missing `time` would crash same-day sort in getMonthTransactions
       transactions.forEach(tx => { if (!tx.time) tx.time = '12:00'; });
       CARDS = d.cards || [];
+      // Purge the legacy in-memory displayName from older client versions
+      // on every load — defence-in-depth alongside the saveEditCard cleanup
+      // for users who never re-edit a card.
+      for (const c of CARDS) { delete c.displayName; }
       budgets = d.budgets || {};
       subscriptions = d.subscriptions || [];
       nextId = d.nextId || 1;
@@ -5130,6 +5149,10 @@ function initSupabase() {
       if (session) await onSupabaseSignIn(session);
     } else if (event === 'SIGNED_OUT') {
       supabaseAccessToken = null;
+      // Same purge as signOutGoogle — covers token-expiry-driven sign-outs
+      // where the user never tapped Sign Out themselves.
+      localStorage.removeItem('spendlens_provider_token');
+      localStorage.removeItem('spendlens_token_expiry');
       localStorage.removeItem('spendlens_sb_token');
       onSupabaseSignOut();
     } else if (event === 'TOKEN_REFRESHED' && session?.provider_token) {
@@ -5374,6 +5397,13 @@ async function signInWithGoogle() {
 
 async function signOutGoogle() {
   if (supabaseClient) await supabaseClient.auth.signOut();
+  // Explicitly purge the Gmail provider token + cached Supabase access
+  // token from localStorage. supabase-js clears its own session keys, but
+  // not the spendlens_* mirror keys — leaving them behind means a stolen
+  // device could replay them until natural expiry.
+  localStorage.removeItem('spendlens_provider_token');
+  localStorage.removeItem('spendlens_token_expiry');
+  localStorage.removeItem('spendlens_sb_token');
   showSyncBar('success', '👋', 'Signed out');
 }
 
@@ -5397,16 +5427,16 @@ async function loadFromCloud() {
   try {
     const [cardsData, txsData, subsData, paysData, balsData, budsData, incData, goalsData, rulesData, histData, procData, prefsData, schedData, adjData] = await Promise.all([
       sbSelect('cards',               'select=*&order=created_at'),
-      sbSelect('transactions',        'select=*&order=tx_date.desc&limit=5000'),
+      selectAllPaged('transactions',  'select=*&order=tx_date.desc,id.desc'),
       sbSelect('subscriptions',       'select=*'),
-      sbSelect('card_payments',       'select=*&order=payment_date.desc'),
+      selectAllPaged('card_payments', 'select=*&order=payment_date.desc,id.desc'),
       sbSelect('card_balances',       'select=*'),
       sbSelect('budgets',             'select=*'),
       sbSelect('income_entries',      'select=*&order=income_date.desc'),
       sbSelect('savings_goals',       'select=*&order=created_at'),
       sbSelect('merchant_rules',      'select=*'),
       sbSelect('sync_history',        'select=*&order=sync_time.desc&limit=20'),
-      sbSelect('processed_emails',    'select=*'),
+      selectAllPaged('processed_emails', 'select=*&order=email_id.asc,kind.asc'),
       sbSelect('user_preferences',    `select=*&user_id=eq.${currentUserId}&limit=1`),
       sbSelect('scheduled_movements', 'select=*&order=created_at'),
       sbSelect('balance_adjustments', 'select=*&order=adjusted_at.desc&limit=2000'),
@@ -5672,6 +5702,45 @@ async function sbDeleteEq(table, filters) {
 }
 async function sbSelect(table, qs = 'select=*') {
   return sbFetch(`${table}?${qs}`);
+}
+
+// Paged select for tables that may exceed PostgREST's 1000-row default
+// cap (transactions, card_payments, processed_emails). Walks offset
+// pages until a short page is returned. Preserves the caller's order=
+// clause so the merged result is in the same order as a single fetch
+// would be.
+//
+// IMPORTANT: callers MUST pass an `order=` clause that includes a
+// deterministic tiebreaker (typically `,id.desc` or similar). Without
+// one, same-key rows can shuffle between offset pages and cause
+// drops/duplicates across page boundaries.
+async function selectAllPaged(table, qs = 'select=*', opts = {}) {
+  const pageSize = opts.pageSize || 1000;
+  const maxPages = opts.maxPages || 100; // 100k row safety cap
+  if (!/(^|&)order=/.test(qs)) {
+    // Lightweight guardrail — don't throw, just flag at the console so a
+    // future caller who forgets gets a visible reminder.
+    console.warn(`[selectAllPaged] ${table} called with no order= clause; pagination is non-deterministic`);
+  }
+  const out = [];
+  for (let page = 0; page < maxPages; page++) {
+    const pagedQs = `${qs}&offset=${page * pageSize}&limit=${pageSize}`;
+    const rows = await sbFetch(`${table}?${pagedQs}`);
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    out.push(...rows);
+    if (rows.length < pageSize) break;
+    if (page === maxPages - 1) {
+      console.warn(`[selectAllPaged] ${table} hit maxPages=${maxPages} — possible broken cursor; bailing`);
+    }
+  }
+  return out;
+}
+
+async function sbRpc(fnName, args) {
+  return sbFetch('rpc/' + fnName, {
+    method: 'POST',
+    body: JSON.stringify(args || {}),
+  });
 }
 
 async function flushToCloud() {
@@ -5971,6 +6040,25 @@ async function migrateLocalToCloud() {
   });
   budgets = newBudgets;
 
+  // Remap account FKs on scheduled movements + balance adjustments. These
+  // got skipped in the original migration, so on first cloud sign-in they
+  // pointed at legacy card ids that no longer exist — the Accounts UI
+  // rendered '—' for source/target until the user re-edited each row.
+  // Only rewrite when a known mapping exists; orphans are left alone +
+  // logged so we don't accidentally null out a still-valid id. Warnings
+  // are unthrottled — orphan volume is low (a handful per affected user)
+  // and a shared throttle here would let one category mask the other.
+  (scheduledMovements || []).forEach(s => {
+    if (s.sourceAccountId != null && cardMap[s.sourceAccountId]) s.sourceAccountId = cardMap[s.sourceAccountId];
+    else if (s.sourceAccountId != null) console.warn('[migrate] orphaned scheduledMovement account ref', s.sourceAccountId);
+    if (s.targetAccountId != null && cardMap[s.targetAccountId]) s.targetAccountId = cardMap[s.targetAccountId];
+    if (s.cardId != null && cardMap[s.cardId]) s.cardId = cardMap[s.cardId];
+  });
+  (balanceAdjustments || []).forEach(a => {
+    if (a.accountId != null && cardMap[a.accountId]) a.accountId = cardMap[a.accountId];
+    else if (a.accountId != null) console.warn('[migrate] orphaned balanceAdjustment account ref', a.accountId);
+  });
+
   saveToLocalStorage();
   await flushToCloud();
 }
@@ -6091,10 +6179,12 @@ async function syncGmail(silent = false) {
           processedEmailIds.add(msgId);
         } else {
           // Surface the failure so it's diagnosable from the browser
-          // console without UI plumbing. Subjects only — no body content.
+          // console without UI plumbing. Don't log the raw subject — it can
+          // contain PII (merchant names, amounts). A short prefix + length
+          // is enough to identify the pattern without leaking the content.
           const headers = msg.payload?.headers || [];
           const subj = headers.find(h => h.name === 'Subject')?.value || '(no subject)';
-          console.warn('[gmail] parse failed for', issuer, 'msgId', msgId, 'subject:', subj);
+          console.warn('[gmail] parse failed for', issuer, 'msgId', msgId, 'subject hash:', subj.slice(0,8) + '…(len=' + subj.length + ')');
         }
       }
     } catch(e) {
@@ -6138,7 +6228,7 @@ async function syncGmail(silent = false) {
         } else {
           const headers = msg.payload?.headers || [];
           const subj = headers.find(h => h.name === 'Subject')?.value || '(no subject)';
-          console.warn('[gmail] payment parse failed for', issuer, 'msgId', msgId, 'subject:', subj);
+          console.warn('[gmail] payment parse failed for', issuer, 'msgId', msgId, 'subject hash:', subj.slice(0,8) + '…(len=' + subj.length + ')');
         }
       }
     } catch(e) { /* non-fatal — payment emails best-effort */ }
@@ -6690,7 +6780,7 @@ function autoPostSubscriptions() {
   if (posted > 0) {
     saveToStorage();
     renderAll();
-    showSyncBar('success', '🔄', `<strong>${posted}</strong> subscription${posted > 1 ? 's' : ''} auto-posted`);
+    showSyncBarHtml('success', '🔄', `<strong>${posted}</strong> subscription${posted > 1 ? 's' : ''} auto-posted`);
   }
 }
 function openReassignModal(txId) {
@@ -6707,7 +6797,7 @@ function openReassignModal(txId) {
         <button class="modal-close" onclick="document.getElementById('reassignOverlay').remove()">✕</button>
       </div>
       <div style="font-size:13px;color:var(--text-dim);margin-bottom:16px">
-        <strong style="color:var(--text)">${tx.merchant}</strong> — ${fmtMoney(tx.amount)}<br>
+        <strong style="color:var(--text)">${escapeHtml(tx.merchant)}</strong> — ${fmtMoney(tx.amount)}<br>
         Currently: <span style="color:var(--accent)">${CATEGORIES.find(c=>c.id===tx.category)?.icon} ${CATEGORIES.find(c=>c.id===tx.category)?.name||'Other'}</span>
       </div>
       <div class="form-label">Change Category</div>
@@ -6718,7 +6808,7 @@ function openReassignModal(txId) {
           </button>`).join('')}
       </div>
       <button class="submit-btn danger" style="font-size:14px;padding:12px" onclick="deleteTransaction('${txId}')">🗑️ Delete Transaction</button>
-      <div style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:10px">Category changes are remembered for future "${tx.merchant.split(' ')[0]}" transactions</div>
+      <div style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:10px">Category changes are remembered for future "${escapeHtml(tx.merchant.split(' ')[0])}" transactions</div>
     </div>`;
   document.body.appendChild(overlay);
 }
@@ -6790,14 +6880,52 @@ function updateSyncButton(state) {
   }
 }
 
-function showSyncBar(type, icon, msg) {
+// showSyncBar — DEFAULT: treats `text` as plain text (textContent). Safe for
+// arbitrary interpolations of error.message / PostgREST error bodies / any
+// user-controlled string. No escapeHtml() needed at the call site.
+function showSyncBar(type, icon, text) {
   const bar = document.getElementById('syncBar');
   bar.className = `sync-bar visible ${type}`;
   document.getElementById('syncBarIcon').textContent = icon;
-  document.getElementById('syncBarText').innerHTML = msg;
+  document.getElementById('syncBarText').textContent = text;
+  if (type === 'success') setTimeout(hideSyncBar, 5000);
+}
+// showSyncBarHtml — HTML-rendering variant for callers that need <strong>
+// or other markup. Callers MUST escape every dynamic interpolation with
+// escapeHtml(). Use showSyncBar (above) for plain text — it's safer.
+function showSyncBarHtml(type, icon, htmlString) {
+  const bar = document.getElementById('syncBar');
+  bar.className = `sync-bar visible ${type}`;
+  document.getElementById('syncBarIcon').textContent = icon;
+  document.getElementById('syncBarText').innerHTML = htmlString;
   if (type === 'success') setTimeout(hideSyncBar, 5000);
 }
 function hideSyncBar() { document.getElementById('syncBar').classList.remove('visible'); }
+
+// ─── Debug overlay opt-in (Settings → version line long-press) ──────
+// 4-second press on the app-version line toggles the spendlens_debug
+// flag in localStorage. When set, the ?debug=1 URL parameter activates
+// the on-screen console capture (see <script> at top of file). Kept
+// inconspicuous so casual users won't trip it.
+let _debugFlagPressTimer = null;
+function startDebugFlagPress(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  cancelDebugFlagPress();
+  _debugFlagPressTimer = setTimeout(() => {
+    _debugFlagPressTimer = null;
+    const cur = localStorage.getItem('spendlens_debug') === '1';
+    if (cur) {
+      localStorage.removeItem('spendlens_debug');
+      showSyncBar('success', '🛠️', 'Debug overlay disabled');
+    } else {
+      localStorage.setItem('spendlens_debug', '1');
+      showSyncBar('success', '🛠️', 'Debug overlay enabled — reload with ?debug=1');
+    }
+  }, 4000);
+}
+function cancelDebugFlagPress() {
+  if (_debugFlagPressTimer) { clearTimeout(_debugFlagPressTimer); _debugFlagPressTimer = null; }
+}
 
 // Lightweight status indicator — does NOT hijack the sync bar for routine
 // background flushes (those should be silent). Only surfaces errors.
@@ -7366,10 +7494,18 @@ function renderCards() {
     const ct = ctx.reduce((s,tx) => s+tx.amount, 0);
     const budget = budgets[card.id];
     const pct = budget ? Math.min((ct/budget)*100, 100) : 0;
-    const barColor = pct >= 100 ? 'var(--red)' : pct >= 80 ? 'var(--amber)' : card.color;
-    h += `<div class="card-chip ${selectedCard===card.id?'active':''}" data-card="${card.id}" onclick="selectCard('${card.id}')" style="--card-color:${card.color}">
-      <style>.card-chip[data-card="${card.id}"]::before{background:${card.color}}</style>
-      <div class="card-name">${card.name}</div><div class="card-last4">•••• ${card.last4}</div>
+    // card.color comes from user input via the Add Card flow — pin it to a
+    // strict CSS hex shape before letting it anywhere near a style attribute.
+    const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(card.color) ? card.color : '#888';
+    const barColor = pct >= 100 ? 'var(--red)' : pct >= 80 ? 'var(--amber)' : safeColor;
+    // card.id is a crypto.randomUUID() at write time, but defend in depth:
+    // only emit it raw inside the data-attribute / onclick if it looks like
+    // a UUID, otherwise drop to a no-op id. The per-card stripe colour is
+    // applied via the --card-color custom property (see card-chip::before
+    // in the stylesheet) so the id never appears inside a <style> block.
+    const safeId = /^[0-9a-fA-F-]{36}$/.test(card.id) ? card.id : '';
+    h += `<div class="card-chip ${selectedCard===card.id?'active':''}" data-card="${escapeHtml(safeId)}" onclick="selectCard('${safeId}')" style="--card-color:${safeColor}">
+      <div class="card-name">${escapeHtml(card.name)}</div><div class="card-last4">•••• ${escapeHtml(card.last4)}</div>
       <div class="card-amount">${fmtMoney(ct)}</div>
       <div class="card-count">${ctx.length} transactions</div>
       ${budget ? `<div class="card-budget-mini"><div class="card-budget-mini-fill" style="width:${pct}%;background:${barColor}"></div></div>` : ''}
@@ -7521,7 +7657,7 @@ function renderTransactions(f) {
       return `<div class="tx-item ${tx.source==='gmail'?'gmail-sourced':''}" onclick="openReassignModal('${tx.id}')">
         <div class="tx-icon" style="background:${cat.color}22">${cat.icon}</div>
         <div class="tx-details">
-          <div class="tx-merchant">${tx.merchant}</div>
+          <div class="tx-merchant">${escapeHtml(tx.merchant)}</div>
           <div class="tx-meta">
             <span class="tx-card-dot" style="background:${card?.color||'#666'}"></span>
             ${card?.name||'Unknown'} •••• ${card?.last4||'????'}
@@ -7560,8 +7696,8 @@ function renderInsights(f) {
   c.innerHTML = `
     <div class="insight-card"><div class="insight-title">Average Per Transaction</div><div class="insight-value">${fmtMoney(avg)}</div><div class="insight-note">Across ${f.length} transactions</div></div>
     <div class="insight-card"><div class="insight-title">Daily Average</div><div class="insight-value">${fmtMoney((total/daysInMonth))}</div><div class="insight-note">Based on ${daysInMonth} days</div></div>
-    <div class="insight-card"><div class="insight-title">Largest Transaction</div><div class="insight-value">${fmtMoney(max)}</div><div class="insight-note">${maxTx?maxTx.merchant:'N/A'}</div></div>
-    <div class="insight-card"><div class="insight-title">Top Merchant</div><div class="insight-value">${topM?topM[0]:'N/A'}</div><div class="insight-note">${topM?fmtMoney(topM[1])+' total':''}</div></div>
+    <div class="insight-card"><div class="insight-title">Largest Transaction</div><div class="insight-value">${fmtMoney(max)}</div><div class="insight-note">${maxTx?escapeHtml(maxTx.merchant):'N/A'}</div></div>
+    <div class="insight-card"><div class="insight-title">Top Merchant</div><div class="insight-value">${topM?escapeHtml(topM[0]):'N/A'}</div><div class="insight-note">${topM?fmtMoney(topM[1])+' total':''}</div></div>
     ${gmailCount>0?`<div class="insight-card"><div class="insight-title">📧 Auto-Imported from Gmail</div><div class="insight-value">${gmailCount}</div><div class="insight-note">of ${f.length} total transactions this month</div></div>`:''}`;
   const pCtx = document.getElementById('pieChart').getContext('2d');
   if (pieChart) pieChart.destroy();
@@ -7817,10 +7953,6 @@ function renderGuiltFreeWalletModal() {
   }
 }
 
-function escapeHtml(s) {
-  return String(s || '').replace(/[<>&"']/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
-}
-
 function promptSpendGuiltFree() {
   const balance = gfwBalance();
   if (balance <= 0) { alert("Your wallet is empty. Finish a REPS workout to earn rewards."); return; }
@@ -7951,7 +8083,7 @@ function saveNewCard() {
   saveToStorage(); closeModal('addCardModal'); renderAll(); renderSettingsCards();
   if (typeof renderAccountsPage === 'function') renderAccountsPage();
   const icon = newCardType === 'bank' ? '🏦' : newCardType === 'debit' ? '🏧' : '💳';
-  showSyncBar('success',icon,`<strong>${name}</strong> added`);
+  showSyncBarHtml('success',icon,`<strong>${escapeHtml(name)}</strong> added`);
 }
 
 /** Open the Add Card modal pre-set to Bank → Checking — used by the
@@ -7968,23 +8100,26 @@ function openAddAccountFlow() {
 function openEditCardModal(cardId) {
   const card=CARDS.find(c=>c.id===cardId); if(!card)return;
   document.getElementById('editCardOverlay')?.remove();
+  // card.color is user-supplied (saveNewCard accepts any string the swatch
+  // picker emits, but a forged localStorage row could put anything here).
+  // Pin it to a hex shape before letting it into inline styles.
+  const safeCardColor = /^#[0-9a-fA-F]{3,8}$/.test(card.color) ? card.color : '#888';
   const cardNames=card.issuer&&CARD_DATABASE[card.issuer]?Object.keys(CARD_DATABASE[card.issuer].cards):[];
-  const nameOpts=cardNames.map(n=>`<option value="${n}" ${n===card.name?'selected':''}>${n}</option>`).join('');
+  const nameOpts=cardNames.map(n=>`<option value="${escapeHtml(n)}" ${n===card.name?'selected':''}>${escapeHtml(n)}</option>`).join('');
   const colors=['#006fcf','#d03027','#d71e28','#ff6000','#1a6dcc','#003B70','#BE1E2D','#012169','#6c5ce7','#00d2a0','#e64980','#ff922b','#ffd43b','#51cf66','#868e96'];
   const swatches=colors.map(c=>`<div id="esw-${c.replace('#','')}" onclick="pickEditColor('${c}')" style="width:26px;height:26px;border-radius:6px;background:${c};cursor:pointer;border:2px solid ${c===card.color?'white':'transparent'};flex-shrink:0"></div>`).join('');
   const payments=(cardPayments?.[cardId]||[]).slice(0,3);
-  const pHtml=payments.length?payments.map(p=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:6px 0;border-bottom:1px solid var(--border)"><span style="color:var(--text-dim)">${p.date} ${p.source==='gmail'?'📧':'✏️'}</span><span style="color:var(--green);font-family:'JetBrains Mono',monospace;font-weight:600">+${fmtMoney(p.amount)}</span></div>`).join(''):'<div style="font-size:12px;color:var(--text-muted);padding:8px 0">No payments logged</div>';
+  const pHtml=payments.length?payments.map(p=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:6px 0;border-bottom:1px solid var(--border)"><span style="color:var(--text-dim)">${escapeHtml(p.date)} ${p.source==='gmail'?'📧':'✏️'}</span><span style="color:var(--green);font-family:'JetBrains Mono',monospace;font-weight:600">+${fmtMoney(p.amount)}</span></div>`).join(''):'<div style="font-size:12px;color:var(--text-muted);padding:8px 0">No payments logged</div>';
   const overlay=document.createElement('div');
   overlay.className='modal-overlay open'; overlay.id='editCardOverlay';
   overlay.onclick=(e)=>{if(e.target===overlay)overlay.remove();};
   overlay.innerHTML=`<div class="modal" style="padding-bottom:calc(20px + 80px + var(--safe-bottom))">
     <div class="modal-top"><h2>Edit Card</h2><button class="modal-close" onclick="document.getElementById('editCardOverlay').remove()">✕</button></div>
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px"><div style="width:5px;height:44px;border-radius:3px;background:${card.color};flex-shrink:0"></div><div><div style="font-size:15px;font-weight:700">${card.name}</div><div style="font-size:12px;color:var(--text-dim)">•••• ${card.last4} · ${card.type||'credit'}</div></div></div>
-    ${cardNames.length?`<div class="form-group"><label class="form-label">Card Product</label><select class="form-input" id="editCardName" onchange="refreshEditRewards('${cardId}')">${nameOpts}<option value="">Other</option></select></div>`:''}
-    <div class="form-group"><label class="form-label">Display Name (override)</label><input type="text" class="form-input" id="editCardDisplayName" value="${card.displayName||''}" placeholder="Custom name"></div>
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px"><div style="width:5px;height:44px;border-radius:3px;background:${safeCardColor};flex-shrink:0"></div><div><div style="font-size:15px;font-weight:700">${escapeHtml(card.name)}</div><div style="font-size:12px;color:var(--text-dim)">•••• ${escapeHtml(card.last4)} · ${escapeHtml(card.type||'credit')}</div></div></div>
+    ${cardNames.length?`<div class="form-group"><label class="form-label">Card name</label><select class="form-input" id="editCardName" onchange="refreshEditRewards('${cardId}')">${nameOpts}<option value="">Other</option></select><div style="font-size:11px;color:var(--text-muted);margin-top:4px">This name appears throughout the app.</div></div>`:''}
     <div class="form-row">
-      <div class="form-group"><label class="form-label">Credit Limit ($)</label><input type="number" class="form-input" id="editCardLimit" value="${card.creditLimit||''}" placeholder="10000" inputmode="decimal"></div>
-      <div class="form-group"><label class="form-label">Payment Due Day</label><input type="number" class="form-input" id="editCardPayDay" value="${card.payDay||''}" placeholder="25" min="1" max="31" inputmode="numeric"></div>
+      <div class="form-group"><label class="form-label">Credit Limit ($)</label><input type="number" class="form-input" id="editCardLimit" value="${escapeHtml(card.creditLimit ?? '')}" placeholder="10000" inputmode="decimal"></div>
+      <div class="form-group"><label class="form-label">Payment Due Day</label><input type="number" class="form-input" id="editCardPayDay" value="${escapeHtml(card.payDay ?? '')}" placeholder="25" min="1" max="31" inputmode="numeric"></div>
     </div>
     <div class="form-group"><label class="form-label">Color</label><div style="display:flex;gap:5px;flex-wrap:wrap">${swatches}</div></div>
     <div id="editCardRewards" style="font-size:13px;color:var(--text-dim);margin-bottom:14px">${getCardRewardsHTML(card)}</div>
@@ -8000,12 +8135,18 @@ function saveEditCard(cardId){
   const card=CARDS.find(c=>c.id===cardId);if(!card)return;
   const overlay=document.getElementById('editCardOverlay');
   const newName=document.getElementById('editCardName')?.value;
-  const displayName=document.getElementById('editCardDisplayName')?.value.trim();
   const limit=parseFloat(document.getElementById('editCardLimit')?.value)||0;
   const payDay=parseInt(document.getElementById('editCardPayDay')?.value)||0;
   const color=overlay?.dataset?.color;
   if(newName&&newName!=='')card.name=newName;
-  if(displayName){card.displayName=displayName;card.name=displayName;}
+  // Clean up any legacy in-memory displayName from older client versions —
+  // it was never persisted to cloud, so dropping it here loses nothing on
+  // reload. If displayName was the source of the current card.name, the
+  // name is already correct; we just delete the dead field.
+  if(card.displayName){
+    if(!card.name||card.name==='')card.name=card.displayName;
+    delete card.displayName;
+  }
   card.creditLimit=limit; card.payDay=payDay;
   if(color)card.color=color;
   saveToStorage(); overlay?.remove(); renderAll(); renderSettingsCards();
@@ -8029,9 +8170,14 @@ function savePayment(cardId,source,amount=null,date=null){
   if(!exists){
     const sourceAccountId = (source === 'manual' || source === 'sage') ? getDefaultCashAccountId() : null;
     cardPayments[cardId].unshift({id:crypto.randomUUID(),date:payDate,amount:payAmt,source,sourceAccountId});
-    if(cardPayments[cardId].length>20)cardPayments[cardId].pop();
+    // Queue the popped row's id for cloud delete so the cap propagates;
+    // otherwise the cloud row lingers forever and storage grows unbounded.
+    if(cardPayments[cardId].length>20){
+      const popped=cardPayments[cardId].pop();
+      if(popped?.id)cloudDeletes.card_payments.push(popped.id);
+    }
     if(sourceAccountId) adjustAccountBalance(sourceAccountId, -payAmt);
-    prunePayments();saveToStorage();showSyncBar('success','✅',`Payment of <strong>${fmtMoney(payAmt)}</strong> recorded`);
+    prunePayments();saveToStorage();showSyncBarHtml('success','✅',`Payment of <strong>${fmtMoney(payAmt)}</strong> recorded`);
   }
   document.getElementById('logPaymentOverlay')?.remove();
 }
@@ -8084,13 +8230,15 @@ function saveIncome(){
   if (destinationAccountId && frequency === 'once') adjustAccountBalance(destinationAccountId, +amount);
   saveToStorage(); closeModal('addIncomeModal'); renderFinanceHub();
   if (typeof renderAccountsPage === 'function') renderAccountsPage();
-  showSyncBar('success','💵',`Income of <strong>${fmtMoney(amount, {decimals: 0})}</strong> logged`);
+  showSyncBarHtml('success','💵',`Income of <strong>${fmtMoney(amount, {decimals: 0})}</strong> logged`);
 }
 
 function deleteIncome(id){
   const removed = incomeEntries.find(e => e.id === id);
   // Reverse the destination-account credit, but only for one-time entries
-  // (recurring entries don't credit on save — see saveIncome / applyOneSchedule).
+  // (recurring entries don't credit on save — auto-applied salary rows
+  // are created by the auto-apply path in applyAutoSchedules, which
+  // posts them as frequency='once').
   if (removed?.destinationAccountId && removed.frequency === 'once') {
     adjustAccountBalance(removed.destinationAccountId, -Number(removed.amount || 0));
   }
@@ -8505,14 +8653,14 @@ function saveGoal(){
   const colors=['#6c5ce7','#00d2a0','#4dabf7','#ffd43b','#ff6b6b','#e64980','#ff922b','#51cf66'];
   if(editId){const g=savingsGoals.find(g=>g.id===editId);if(g){g.name=name;g.target=target;g.savedSoFar=savedSoFar;g.deadline=deadline;g.icon=selectedGoalIcon;}}
   else savingsGoals.push({id:crypto.randomUUID(),name,target,savedSoFar,deadline,icon:selectedGoalIcon,color:colors[savingsGoals.length%colors.length],createdAt:ptDateStr()});
-  saveToStorage();closeModal('addGoalModal');renderGoals();showSyncBar('success','🎯',`Goal <strong>${name}</strong> saved`);
+  saveToStorage();closeModal('addGoalModal');renderGoals();showSyncBarHtml('success','🎯',`Goal <strong>${escapeHtml(name)}</strong> saved`);
 }
 function addToGoal(goalId){
   const g=savingsGoals.find(g=>g.id===goalId);if(!g)return;
   const amt=parseFloat(prompt(`Add to "${g.name}" (currently ${fmtMoney((g.savedSoFar||0), {decimals: 0})} saved):`));
   if(!amt||amt<=0)return;
   g.savedSoFar=Math.min((g.savedSoFar||0)+amt,g.target);saveToStorage();renderGoals();
-  showSyncBar('success','💰',`${fmtMoney(amt)} added to <strong>${g.name}</strong>`);
+  showSyncBarHtml('success','💰',`${fmtMoney(amt)} added to <strong>${escapeHtml(g.name)}</strong>`);
 }
 function deleteGoal(goalId){if(!confirm('Delete this goal?'))return;cloudDeletes.savings_goals.push(goalId);savingsGoals=savingsGoals.filter(g=>g.id!==goalId);saveToStorage();renderGoals();}
 function renderGoals(){
@@ -8792,14 +8940,19 @@ function saveManualPayment() {
   const exists = cardPayments[cardId].some(p => p.date === date && Math.abs(p.amount - amount) < 0.01);
   if (!exists) {
     cardPayments[cardId].unshift({ id: crypto.randomUUID(), date, amount, source: 'manual', note, sourceAccountId });
-    if (cardPayments[cardId].length > 50) cardPayments[cardId].pop();
+    // Queue the popped row's id for cloud delete so the cap propagates;
+    // otherwise the cloud row lingers forever and storage grows unbounded.
+    if (cardPayments[cardId].length > 50) {
+      const popped = cardPayments[cardId].pop();
+      if (popped?.id) cloudDeletes.card_payments.push(popped.id);
+    }
     // Deduct from the source account so its balance stays in sync.
     if (sourceAccountId) adjustAccountBalance(sourceAccountId, -amount);
   }
   prunePayments();
   saveToStorage();
   closeModal('addPaymentModal');
-  showSyncBar('success', '✅', `Payment of <strong>${fmtMoney(amount)}</strong> logged`);
+  showSyncBarHtml('success', '✅', `Payment of <strong>${fmtMoney(amount)}</strong> logged`);
   renderPaymentsPage();
   renderFinCardBalances(); // refresh Finance Hub card balances if visible
   if (typeof renderAccountsPage === 'function') renderAccountsPage();
@@ -9467,10 +9620,6 @@ function sageCommitTransaction(p) {
   if (parts.length === 3) { currentYear = +parts[0]; currentMonth = +parts[1] - 1; updateMonthLabel?.(); }
   renderAll();
   sageAppendMsg('assistant', `✓ Saved: ${fmtMoney(tx.amount)} at ${tx.merchant} on ${tx.date}.`);
-}
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 // ─── Delete transaction via Sage ─────────────────────────────
@@ -10777,10 +10926,6 @@ init();
     `).join('');
   }
 
-  function escapeHtml(s) {
-    return (s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  }
-
   function boldUpdate() {
     updateBoldDateEyebrow();
     updateBoldRing();
@@ -11705,7 +11850,7 @@ function saveAccountBalance() {
   closeModal('setAccountBalanceModal');
   renderAccountsPage();
   renderCashTile();
-  showSyncBar('success', '🏦', `Balance updated to <strong>${fmtMoney(amt)}</strong>`);
+  showSyncBarHtml('success', '🏦', `Balance updated to <strong>${fmtMoney(amt)}</strong>`);
 }
 
 // ─── Adjust Account Balance (one-off credit/debit) ────────────────────
@@ -11773,7 +11918,7 @@ function saveAdjustAccountBalance() {
   const sign = delta > 0 ? '+' : '−';
   const flavor = delta > 0 ? '💵' : '💸';
   const catLabel = (ADJUSTMENT_CATEGORIES.find(c => c.id === category) || {}).label || 'Other';
-  showSyncBar('success', flavor, `${sign}${fmtMoney(amt)} · ${catLabel}${note ? ' · ' + note : ''}`);
+  showSyncBarHtml('success', flavor, `${sign}${fmtMoney(amt)} · ${escapeHtml(catLabel)}${note ? ' · ' + escapeHtml(note) : ''}`);
 }
 
 // ─── Schedule modal ───────────────────────────────────────────────────
@@ -11929,7 +12074,7 @@ function saveSchedule() {
   if (autoApply && typeof applyAutoSchedules === 'function') applyAutoSchedules();
   renderAccountsPage();
   renderCashFlowCalendar();
-  showSyncBar('success', '📅', `Schedule <strong>${label}</strong> saved`);
+  showSyncBarHtml('success', '📅', `Schedule <strong>${escapeHtml(label)}</strong> saved`);
 }
 
 function deleteSchedule(id) {
@@ -11942,9 +12087,41 @@ function deleteSchedule(id) {
 }
 
 // ─── Auto-apply runner ────────────────────────────────────────────────
-// Run after loadFromCloud. For every active+autoApply schedule, if the
-// current period (YYYY-MM in Pacific time) is past last_applied_period
-// and today's day-of-month >= the schedule's day, apply it.
+// Client-side two-step apply: for every active+autoApply schedule whose
+// due date has arrived, mutate local state (cardBalances + income/payment
+// rows) and stamp lastAppliedPeriod. saveToStorage + scheduleFlush(0)
+// then carry everything to cloud in the next flush batch.
+//
+// NOTE: this is a deliberate revert to the pre-RPC client path. An atomic
+// server-side apply_schedule RPC is defined in
+// supabase/migrations/20260522120000_apply_schedule_rpc.sql, but that
+// migration has NOT been applied to prod — calling it 404s and silently
+// no-ops every auto-apply (paychecks/rent/card-payments never fire). We
+// will re-adopt the RPC when the migration ships.
+//
+// Known race (the RPC was designed to fix this). There are two distinct
+// failure modes worth keeping straight:
+//
+//   1. Single-device mid-apply crash. The local saveToLocalStorage at the
+//      end of the loop persists BOTH the side-effect mutations (balances,
+//      payments, scheduledMovements.lastAppliedPeriod) and the period
+//      stamp atomically. If we crash mid-loop, none of it lands locally,
+//      so on next load we re-apply from scratch — re-apply, not duplicate.
+//      This is fine.
+//
+//   2. Cross-device cloud-flush partial-tier landing. The flush after the
+//      loop writes scheduledMovements in one tier and the resulting
+//      cards/cardPayments/cardBalances in other tiers. If only some of
+//      those tiers land before the network dies (or the tab closes
+//      between tier writes), another device pulling cloud sees a
+//      mismatched snapshot — e.g. balances bumped but
+//      scheduledMovements.lastAppliedPeriod NOT bumped — and re-applies
+//      the side effect on its own loop run, producing a duplicate.
+//
+// The atomic apply_schedule RPC fixes (2) by doing the whole bundle in
+// one server transaction. Until that migration ships, (2) is the
+// surviving exposure — strictly better than the pre-revert state where
+// every auto-apply silently no-op'd, but not zero.
 function applyAutoSchedules() {
   if (!scheduledMovements || scheduledMovements.length === 0) return;
   const now = new Date();
@@ -11995,10 +12172,16 @@ function applyAutoSchedules() {
       if (todayDay < effectiveDay) continue;
     }
 
+    // Fast-skip gate — stops re-applying within the same period. The
+    // local copy is updated immediately below; the cloud copy lands on
+    // the next flush.
     if (s.lastAppliedPeriod && s.lastAppliedPeriod >= periodKey) continue;
 
     try {
       applyOneSchedule(s, periodKey, effectiveDay);
+      // Stamp lastAppliedPeriod LAST, after side effects, so worst-case
+      // on a mid-apply tab-close is a duplicate apply (recoverable by
+      // the user) rather than a silent no-op (invisible to the user).
       s.lastAppliedPeriod = periodKey;
       appliedCount++;
     } catch (e) {
@@ -12020,7 +12203,7 @@ function applyAutoSchedules() {
     // to navigate away and back. (renderAll itself calls renderCashTile.)
     if (typeof renderAll === 'function') renderAll();
     if (typeof renderAccountsPage === 'function') renderAccountsPage();
-    showSyncBar('success', '⚙️', `Auto-applied <strong>${appliedCount}</strong> scheduled item${appliedCount === 1 ? '' : 's'}`);
+    showSyncBarHtml('success', '⚙️', `Auto-applied <strong>${appliedCount}</strong> scheduled item${appliedCount === 1 ? '' : 's'}`);
   }
 }
 
@@ -12050,6 +12233,9 @@ function applyOneSchedule(s, periodKey, effectiveDay) {
   } else if (s.kind === 'outflow') {
     if (s.sourceAccountId) adjustAccountBalance(s.sourceAccountId, -s.amount);
   } else if (s.kind === 'card_payment') {
+    // Debit the funding account. Do NOT bump the credit card's
+    // statementBalance — getEstimatedBalance() folds cardPayments into
+    // the displayed balance, so a direct bump would double-count.
     if (s.sourceAccountId) adjustAccountBalance(s.sourceAccountId, -s.amount);
     if (s.cardId) {
       if (!cardPayments) cardPayments = {};
@@ -12574,7 +12760,7 @@ function confirmStatementImport() {
   if (typeof renderFinanceHub === 'function') renderFinanceHub();
   if (typeof renderCashFlowCalendar === 'function') renderCashFlowCalendar();
   if (typeof renderAccountsPage === 'function') renderAccountsPage();
-  showSyncBar('success', '✅', `Imported <strong>${selected.length}</strong> transaction${selected.length === 1 ? '' : 's'} from statement`);
+  showSyncBarHtml('success', '✅', `Imported <strong>${selected.length}</strong> transaction${selected.length === 1 ? '' : 's'} from statement`);
   _pendingStatementCandidates = [];
 }
 
