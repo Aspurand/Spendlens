@@ -12,10 +12,17 @@
 <meta name="theme-color" content="#F6F2EA">
 <title>SpendLens</title>
 <script>
-// Mobile debug overlay — activate with ?debug=1 in URL.
-// Captures console.log / console.error and shows them in a scrollable panel.
+// Mobile debug overlay — activate with ?debug=1 in URL, but only when running
+// on localhost OR when the opt-in flag (localStorage.spendlens_debug='1') is
+// set. This blocks phishing-style links like https://<app>?debug=1 from
+// surfacing PII (email subjects, PostgREST errors, stack traces) on a
+// victim's screen. The Settings → version-line long-press flips the flag.
 (function(){
-  if (!/[?&]debug=1/.test(location.search)) return;
+  const wantsDebug = (new URLSearchParams(location.search).get('debug') === '1');
+  if (!wantsDebug) return;
+  const isLocal = (location.hostname === 'localhost' || location.hostname === '127.0.0.1');
+  const optedIn = (function(){ try { return localStorage.getItem('spendlens_debug') === '1'; } catch { return false; } })();
+  if (!isLocal && !optedIn) return;
   const panel = document.createElement('div');
   panel.id = '__debug_panel__';
   panel.style.cssText = 'position:fixed;bottom:0;left:0;right:0;z-index:2147483647;'
@@ -4040,7 +4047,7 @@ select.form-input {
     <div><div class="setting-label" style="color:var(--red)">Clear All Data</div><div class="setting-desc">Remove all transactions</div></div>
     <div class="setting-arrow">›</div>
   </div>
-  <div class="app-version">SpendLens v4.0 · Smart Budget Edition<br>Built for Aditya</div>
+  <div class="app-version" id="appVersionLine" onpointerdown="startDebugFlagPress(event)" onpointerup="cancelDebugFlagPress()" onpointercancel="cancelDebugFlagPress()" onpointerleave="cancelDebugFlagPress()">SpendLens v4.0 · Smart Budget Edition<br>Built for Aditya</div>
 </div>
 </div>
 
@@ -6146,10 +6153,12 @@ async function syncGmail(silent = false) {
           processedEmailIds.add(msgId);
         } else {
           // Surface the failure so it's diagnosable from the browser
-          // console without UI plumbing. Subjects only — no body content.
+          // console without UI plumbing. Don't log the raw subject — it can
+          // contain PII (merchant names, amounts). A short prefix + length
+          // is enough to identify the pattern without leaking the content.
           const headers = msg.payload?.headers || [];
           const subj = headers.find(h => h.name === 'Subject')?.value || '(no subject)';
-          console.warn('[gmail] parse failed for', issuer, 'msgId', msgId, 'subject:', subj);
+          console.warn('[gmail] parse failed for', issuer, 'msgId', msgId, 'subject hash:', subj.slice(0,8) + '…(len=' + subj.length + ')');
         }
       }
     } catch(e) {
@@ -6193,7 +6202,7 @@ async function syncGmail(silent = false) {
         } else {
           const headers = msg.payload?.headers || [];
           const subj = headers.find(h => h.name === 'Subject')?.value || '(no subject)';
-          console.warn('[gmail] payment parse failed for', issuer, 'msgId', msgId, 'subject:', subj);
+          console.warn('[gmail] payment parse failed for', issuer, 'msgId', msgId, 'subject hash:', subj.slice(0,8) + '…(len=' + subj.length + ')');
         }
       }
     } catch(e) { /* non-fatal — payment emails best-effort */ }
@@ -6853,6 +6862,31 @@ function showSyncBar(type, icon, msg) {
   if (type === 'success') setTimeout(hideSyncBar, 5000);
 }
 function hideSyncBar() { document.getElementById('syncBar').classList.remove('visible'); }
+
+// ─── Debug overlay opt-in (Settings → version line long-press) ──────
+// 4-second press on the app-version line toggles the spendlens_debug
+// flag in localStorage. When set, the ?debug=1 URL parameter activates
+// the on-screen console capture (see <script> at top of file). Kept
+// inconspicuous so casual users won't trip it.
+let _debugFlagPressTimer = null;
+function startDebugFlagPress(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  cancelDebugFlagPress();
+  _debugFlagPressTimer = setTimeout(() => {
+    _debugFlagPressTimer = null;
+    const cur = localStorage.getItem('spendlens_debug') === '1';
+    if (cur) {
+      localStorage.removeItem('spendlens_debug');
+      showSyncBar('success', '🛠️', 'Debug overlay disabled');
+    } else {
+      localStorage.setItem('spendlens_debug', '1');
+      showSyncBar('success', '🛠️', 'Debug overlay enabled — reload with ?debug=1');
+    }
+  }, 4000);
+}
+function cancelDebugFlagPress() {
+  if (_debugFlagPressTimer) { clearTimeout(_debugFlagPressTimer); _debugFlagPressTimer = null; }
+}
 
 // Lightweight status indicator — does NOT hijack the sync bar for routine
 // background flushes (those should be silent). Only surfaces errors.
