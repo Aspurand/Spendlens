@@ -211,6 +211,10 @@ function teeSseForUsage(
   let tokensIn = 0;
   let tokensOut = 0;
   let accounted = false;
+  // Hoisted so cancel() can abort the upstream read when the consumer
+  // disconnects. Without this the upstream fetch keeps streaming (and
+  // billing for) tokens nobody is listening to.
+  let upstreamReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 
   const finish = () => {
     if (accounted) return;
@@ -221,10 +225,10 @@ function teeSseForUsage(
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
-      const reader = upstream.getReader();
+      upstreamReader = upstream.getReader();
       try {
         while (true) {
-          const { value, done } = await reader.read();
+          const { value, done } = await upstreamReader.read();
           if (done) break;
           // Forward bytes immediately.
           controller.enqueue(value);
@@ -254,14 +258,22 @@ function teeSseForUsage(
         }
         controller.close();
       } catch (e) {
+        // A consumer-side cancel surfaces here as a read error on the next
+        // iteration after upstreamReader.cancel() — that's expected, just
+        // fall through to finish().
         controller.error(e);
       } finally {
         finish();
       }
     },
     cancel() {
-      // Client disconnected mid-stream. Still account what we saw so the
-      // user doesn't get free tokens by closing the tab.
+      // Client disconnected mid-stream. Abort the upstream fetch (propagated
+      // via reader.cancel) so we stop receiving — and stop being billed for —
+      // tokens nobody is consuming. Still record what we saw so the user
+      // doesn't get free tokens by closing the tab.
+      if (upstreamReader) {
+        upstreamReader.cancel().catch(() => {});
+      }
       finish();
     },
   });
