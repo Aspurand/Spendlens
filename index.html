@@ -7961,7 +7961,7 @@ function saveNewCard() {
   saveToStorage(); closeModal('addCardModal'); renderAll(); renderSettingsCards();
   if (typeof renderAccountsPage === 'function') renderAccountsPage();
   const icon = newCardType === 'bank' ? '🏦' : newCardType === 'debit' ? '🏧' : '💳';
-  showSyncBar('success',icon,`<strong>${name}</strong> added`);
+  showSyncBar('success',icon,`<strong>${escapeHtml(name)}</strong> added`);
 }
 
 /** Open the Add Card modal pre-set to Bank → Checking — used by the
@@ -8516,14 +8516,14 @@ function saveGoal(){
   const colors=['#6c5ce7','#00d2a0','#4dabf7','#ffd43b','#ff6b6b','#e64980','#ff922b','#51cf66'];
   if(editId){const g=savingsGoals.find(g=>g.id===editId);if(g){g.name=name;g.target=target;g.savedSoFar=savedSoFar;g.deadline=deadline;g.icon=selectedGoalIcon;}}
   else savingsGoals.push({id:crypto.randomUUID(),name,target,savedSoFar,deadline,icon:selectedGoalIcon,color:colors[savingsGoals.length%colors.length],createdAt:ptDateStr()});
-  saveToStorage();closeModal('addGoalModal');renderGoals();showSyncBar('success','🎯',`Goal <strong>${name}</strong> saved`);
+  saveToStorage();closeModal('addGoalModal');renderGoals();showSyncBar('success','🎯',`Goal <strong>${escapeHtml(name)}</strong> saved`);
 }
 function addToGoal(goalId){
   const g=savingsGoals.find(g=>g.id===goalId);if(!g)return;
   const amt=parseFloat(prompt(`Add to "${g.name}" (currently ${fmtMoney((g.savedSoFar||0), {decimals: 0})} saved):`));
   if(!amt||amt<=0)return;
   g.savedSoFar=Math.min((g.savedSoFar||0)+amt,g.target);saveToStorage();renderGoals();
-  showSyncBar('success','💰',`${fmtMoney(amt)} added to <strong>${g.name}</strong>`);
+  showSyncBar('success','💰',`${fmtMoney(amt)} added to <strong>${escapeHtml(g.name)}</strong>`);
 }
 function deleteGoal(goalId){if(!confirm('Delete this goal?'))return;cloudDeletes.savings_goals.push(goalId);savingsGoals=savingsGoals.filter(g=>g.id!==goalId);saveToStorage();renderGoals();}
 function renderGoals(){
@@ -11776,7 +11776,7 @@ function saveAdjustAccountBalance() {
   const sign = delta > 0 ? '+' : '−';
   const flavor = delta > 0 ? '💵' : '💸';
   const catLabel = (ADJUSTMENT_CATEGORIES.find(c => c.id === category) || {}).label || 'Other';
-  showSyncBar('success', flavor, `${sign}${fmtMoney(amt)} · ${catLabel}${note ? ' · ' + note : ''}`);
+  showSyncBar('success', flavor, `${sign}${fmtMoney(amt)} · ${escapeHtml(catLabel)}${note ? ' · ' + escapeHtml(note) : ''}`);
 }
 
 // ─── Schedule modal ───────────────────────────────────────────────────
@@ -11932,7 +11932,7 @@ function saveSchedule() {
   if (autoApply && typeof applyAutoSchedules === 'function') applyAutoSchedules();
   renderAccountsPage();
   renderCashFlowCalendar();
-  showSyncBar('success', '📅', `Schedule <strong>${label}</strong> saved`);
+  showSyncBar('success', '📅', `Schedule <strong>${escapeHtml(label)}</strong> saved`);
 }
 
 function deleteSchedule(id) {
