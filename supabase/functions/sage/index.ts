@@ -30,6 +30,17 @@ const cors = {
 const anthropic = new Anthropic({ apiKey: ANTHROPIC_KEY! });
 const supabase = createClient(SUPABASE_URL!, SUPABASE_ANON_KEY!);
 
+// Service-role client for writing to sage_usage. SERVICE_ROLE bypasses
+// RLS, which is intentional — the sage_usage table has no row-level
+// policies, only the function (running as service role) writes there.
+// SUPABASE_SERVICE_ROLE_KEY is auto-injected by the Supabase Edge runtime
+// alongside SUPABASE_URL and SUPABASE_ANON_KEY.
+const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+const supabaseAdmin = SUPABASE_SERVICE_ROLE_KEY
+  ? createClient(SUPABASE_URL!, SUPABASE_SERVICE_ROLE_KEY)
+  : null;
+if (!supabaseAdmin) console.warn("[sage] SUPABASE_SERVICE_ROLE_KEY missing — rate limiting disabled");
+
 // ── Input clamps (Sec-P0-002) ─────────────────────────────────────────
 // All limits are picked to be 2x+ what the real client at index.html
 // actually sends today, so they cap runaway/abusive requests without
@@ -81,6 +92,181 @@ const FALLBACK_MODEL = "claude-haiku-4-5";
 // metadata, beta flags, mcp_servers).
 const FORWARDED_KEYS = ["model", "max_tokens", "system", "messages", "output_config", "thinking", "cache_control"] as const;
 
+// ── Daily rate limits (Sec-P0-001) ────────────────────────────────────
+// Per-user, per-day caps. Goal: cap runaway abuse without throttling
+// normal use. Numbers are deliberately generous — a typical user's
+// daily Sage use is well under 20 requests; the cap kicks in for
+// pathological loops only.
+const DAILY_REQUEST_LIMIT = 100;
+const DAILY_INPUT_TOKEN_LIMIT = 200_000;
+const DAILY_OUTPUT_TOKEN_LIMIT = 200_000;
+
+// Day key in America/Los_Angeles, matching the rest of the app's
+// day-bucketing (ptDateStr() in index.html, apply_schedule RPC).
+function dayKey(): string {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" });
+}
+
+// Pre-flight cap check. Returns null if the user has headroom, or an
+// error response if any cap is exceeded. Returns null and logs on any
+// table-access failure — the function must remain usable if the
+// sage_usage migration hasn't been applied yet.
+async function checkDailyLimit(userId: string, day: string): Promise<Response | null> {
+  if (!supabaseAdmin) return null;
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("sage_usage")
+      .select("requests, tokens_in, tokens_out")
+      .eq("user_id", userId)
+      .eq("day", day)
+      .maybeSingle();
+    if (error) {
+      // Most likely cause in staging: relation does not exist. Don't fail
+      // the request; just log and let it through. Once the migration is
+      // applied this branch goes silent.
+      console.warn("[sage] sage_usage select failed (cap check skipped):", error.message);
+      return null;
+    }
+    if (!data) return null;
+    if (data.requests >= DAILY_REQUEST_LIMIT) {
+      return errLimit("requests", DAILY_REQUEST_LIMIT, data.requests);
+    }
+    if (Number(data.tokens_in) >= DAILY_INPUT_TOKEN_LIMIT) {
+      return errLimit("tokens_in", DAILY_INPUT_TOKEN_LIMIT, Number(data.tokens_in));
+    }
+    if (Number(data.tokens_out) >= DAILY_OUTPUT_TOKEN_LIMIT) {
+      return errLimit("tokens_out", DAILY_OUTPUT_TOKEN_LIMIT, Number(data.tokens_out));
+    }
+    return null;
+  } catch (e: any) {
+    console.warn("[sage] cap check threw (skipped):", e?.message);
+    return null;
+  }
+}
+
+function errLimit(metric: string, limit: number, used: number): Response {
+  return new Response(
+    JSON.stringify({ error: "daily_limit_exceeded", metric, limit, used }),
+    { status: 429, headers: { ...cors, "content-type": "application/json" } },
+  );
+}
+
+// Post-call accounting. Increments requests by 1 and adds the token
+// counts from this turn. Safe to call with zero tokens (records the
+// request even if Anthropic returned an error before tokens were
+// reported). Failures are swallowed — rate-limit accounting is
+// best-effort; we never want to fail a successful Anthropic call
+// because the accounting table is unavailable.
+//
+// Implementation note: this is a read-then-upsert pattern, not an
+// atomic increment. Two concurrent requests from the same user can
+// race and one of the increments can be lost. The window is small
+// (single user, sub-second) and the cap is generous, so a few lost
+// increments per day don't materially affect abuse defence. A future
+// migration could add a SECURITY DEFINER RPC for atomic increment
+// if the race becomes visible in practice.
+async function recordUsage(userId: string, day: string, tokensIn: number, tokensOut: number): Promise<void> {
+  if (!supabaseAdmin) return;
+  try {
+    const { data: existing, error: selErr } = await supabaseAdmin
+      .from("sage_usage")
+      .select("requests, tokens_in, tokens_out")
+      .eq("user_id", userId)
+      .eq("day", day)
+      .maybeSingle();
+    if (selErr) {
+      console.warn("[sage] sage_usage select failed (accounting skipped):", selErr.message);
+      return;
+    }
+    const next = {
+      user_id: userId,
+      day,
+      requests: (existing?.requests ?? 0) + 1,
+      tokens_in: Number(existing?.tokens_in ?? 0) + tokensIn,
+      tokens_out: Number(existing?.tokens_out ?? 0) + tokensOut,
+      updated_at: new Date().toISOString(),
+    };
+    const { error: upErr } = await supabaseAdmin
+      .from("sage_usage")
+      .upsert(next, { onConflict: "user_id,day" });
+    if (upErr) console.warn("[sage] sage_usage upsert failed:", upErr.message);
+  } catch (e: any) {
+    console.warn("[sage] recordUsage threw:", e?.message);
+  }
+}
+
+// Wraps an Anthropic SSE stream so we can pass the bytes through
+// unchanged while peeking at message_start (input_tokens) and
+// message_delta (output_tokens) events. When the stream ends we
+// post-account against sage_usage. If anything goes wrong in the
+// peek, we still forward the original bytes — usage accounting is
+// best-effort.
+function teeSseForUsage(
+  upstream: ReadableStream<Uint8Array>,
+  userId: string,
+  day: string,
+): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let tokensIn = 0;
+  let tokensOut = 0;
+  let accounted = false;
+
+  const finish = () => {
+    if (accounted) return;
+    accounted = true;
+    // Fire-and-forget; the response has already been delivered.
+    recordUsage(userId, day, tokensIn, tokensOut).catch(() => {});
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const reader = upstream.getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          // Forward bytes immediately.
+          controller.enqueue(value);
+          // Peek: parse SSE events out of a rolling buffer.
+          try {
+            buffer += decoder.decode(value, { stream: true });
+            let nl: number;
+            while ((nl = buffer.indexOf("\n\n")) !== -1) {
+              const chunk = buffer.slice(0, nl);
+              buffer = buffer.slice(nl + 2);
+              const dataLine = chunk.split("\n").find((l) => l.startsWith("data: "));
+              if (!dataLine) continue;
+              const payload = dataLine.slice(6).trim();
+              if (!payload || payload === "[DONE]") continue;
+              try {
+                const evt = JSON.parse(payload);
+                if (evt.type === "message_start" && evt.message?.usage) {
+                  tokensIn = Number(evt.message.usage.input_tokens || 0);
+                  tokensOut = Number(evt.message.usage.output_tokens || 0);
+                } else if (evt.type === "message_delta" && evt.usage) {
+                  // message_delta carries the running output_tokens.
+                  tokensOut = Number(evt.usage.output_tokens || tokensOut);
+                }
+              } catch { /* malformed event — ignore for accounting */ }
+            }
+          } catch { /* peek errors must never break the passthrough */ }
+        }
+        controller.close();
+      } catch (e) {
+        controller.error(e);
+      } finally {
+        finish();
+      }
+    },
+    cancel() {
+      // Client disconnected mid-stream. Still account what we saw so the
+      // user doesn't get free tokens by closing the tab.
+      finish();
+    },
+  });
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return errJson(405, "method not allowed");
@@ -99,6 +285,13 @@ Deno.serve(async (req) => {
   if (!jwt) return errJson(401, "missing bearer token");
   const { data: { user }, error: authErr } = await supabase.auth.getUser(jwt);
   if (authErr || !user) return errJson(401, "invalid auth");
+
+  // ── Daily cap pre-check. Cheap (one indexed PK lookup) and short-circuits
+  //    any further work if the user is already over. Safe to call when the
+  //    sage_usage table is absent — returns null in that case.
+  const day = dayKey();
+  const overLimit = await checkDailyLimit(user.id, day);
+  if (overLimit) return overLimit;
 
   // ── Parse body
   let body: any;
@@ -228,9 +421,12 @@ Deno.serve(async (req) => {
       });
       if (!upstream.ok || !upstream.body) {
         const text = await upstream.text();
+        // Still record the request — the user consumed quota by triggering an
+        // upstream call, even if Anthropic rejected it. Tokens default to 0.
+        recordUsage(user.id, day, 0, 0).catch(() => {});
         return errJson(upstream.status, text);
       }
-      return new Response(upstream.body, {
+      return new Response(teeSseForUsage(upstream.body, user.id, day), {
         status: 200,
         headers: {
           ...cors,
@@ -243,6 +439,11 @@ Deno.serve(async (req) => {
 
     // Non-streaming: use the SDK for typed errors and easier debugging.
     const resp = await anthropic.messages.create(forwarded as any);
+    const usage = (resp as any)?.usage;
+    const tokensIn = Number(usage?.input_tokens || 0);
+    const tokensOut = Number(usage?.output_tokens || 0);
+    // Best-effort accounting — never let an upsert error fail a real response.
+    recordUsage(user.id, day, tokensIn, tokensOut).catch(() => {});
 
     return new Response(JSON.stringify(resp), {
       status: 200,
@@ -250,6 +451,8 @@ Deno.serve(async (req) => {
     });
   } catch (e: any) {
     console.error("[sage] anthropic error:", e?.status, e?.message);
+    // Still count the request — user consumed quota with the attempt.
+    recordUsage(user.id, day, 0, 0).catch(() => {});
     return errJson(e?.status || 500, e?.message || "anthropic error");
   }
 });
