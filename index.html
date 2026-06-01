@@ -8025,8 +8025,7 @@ function openEditCardModal(cardId) {
   overlay.innerHTML=`<div class="modal" style="padding-bottom:calc(20px + 80px + var(--safe-bottom))">
     <div class="modal-top"><h2>Edit Card</h2><button class="modal-close" onclick="document.getElementById('editCardOverlay').remove()">✕</button></div>
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px"><div style="width:5px;height:44px;border-radius:3px;background:${safeCardColor};flex-shrink:0"></div><div><div style="font-size:15px;font-weight:700">${escapeHtml(card.name)}</div><div style="font-size:12px;color:var(--text-dim)">•••• ${escapeHtml(card.last4)} · ${escapeHtml(card.type||'credit')}</div></div></div>
-    ${cardNames.length?`<div class="form-group"><label class="form-label">Card Product</label><select class="form-input" id="editCardName" onchange="refreshEditRewards('${cardId}')">${nameOpts}<option value="">Other</option></select></div>`:''}
-    <div class="form-group"><label class="form-label">Display Name (override)</label><input type="text" class="form-input" id="editCardDisplayName" value="${escapeHtml(card.displayName ?? '')}" placeholder="Custom name"></div>
+    ${cardNames.length?`<div class="form-group"><label class="form-label">Card name</label><select class="form-input" id="editCardName" onchange="refreshEditRewards('${cardId}')">${nameOpts}<option value="">Other</option></select><div style="font-size:11px;color:var(--text-muted);margin-top:4px">This name appears throughout the app.</div></div>`:''}
     <div class="form-row">
       <div class="form-group"><label class="form-label">Credit Limit ($)</label><input type="number" class="form-input" id="editCardLimit" value="${escapeHtml(card.creditLimit ?? '')}" placeholder="10000" inputmode="decimal"></div>
       <div class="form-group"><label class="form-label">Payment Due Day</label><input type="number" class="form-input" id="editCardPayDay" value="${escapeHtml(card.payDay ?? '')}" placeholder="25" min="1" max="31" inputmode="numeric"></div>
@@ -8045,12 +8044,18 @@ function saveEditCard(cardId){
   const card=CARDS.find(c=>c.id===cardId);if(!card)return;
   const overlay=document.getElementById('editCardOverlay');
   const newName=document.getElementById('editCardName')?.value;
-  const displayName=document.getElementById('editCardDisplayName')?.value.trim();
   const limit=parseFloat(document.getElementById('editCardLimit')?.value)||0;
   const payDay=parseInt(document.getElementById('editCardPayDay')?.value)||0;
   const color=overlay?.dataset?.color;
   if(newName&&newName!=='')card.name=newName;
-  if(displayName){card.displayName=displayName;card.name=displayName;}
+  // Clean up any legacy in-memory displayName from older client versions —
+  // it was never persisted to cloud, so dropping it here loses nothing on
+  // reload. If displayName was the source of the current card.name, the
+  // name is already correct; we just delete the dead field.
+  if(card.displayName){
+    if(!card.name||card.name==='')card.name=card.displayName;
+    delete card.displayName;
+  }
   card.creditLimit=limit; card.payDay=payDay;
   if(color)card.color=color;
   saveToStorage(); overlay?.remove(); renderAll(); renderSettingsCards();
