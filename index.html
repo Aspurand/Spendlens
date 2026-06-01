@@ -5423,16 +5423,16 @@ async function loadFromCloud() {
   try {
     const [cardsData, txsData, subsData, paysData, balsData, budsData, incData, goalsData, rulesData, histData, procData, prefsData, schedData, adjData] = await Promise.all([
       sbSelect('cards',               'select=*&order=created_at'),
-      selectAllPaged('transactions',  'select=*&order=tx_date.desc'),
+      selectAllPaged('transactions',  'select=*&order=tx_date.desc,id.desc'),
       sbSelect('subscriptions',       'select=*'),
-      selectAllPaged('card_payments', 'select=*&order=payment_date.desc'),
+      selectAllPaged('card_payments', 'select=*&order=payment_date.desc,id.desc'),
       sbSelect('card_balances',       'select=*'),
       sbSelect('budgets',             'select=*'),
       sbSelect('income_entries',      'select=*&order=income_date.desc'),
       sbSelect('savings_goals',       'select=*&order=created_at'),
       sbSelect('merchant_rules',      'select=*'),
       sbSelect('sync_history',        'select=*&order=sync_time.desc&limit=20'),
-      selectAllPaged('processed_emails', 'select=*'),
+      selectAllPaged('processed_emails', 'select=*&order=email_id.asc,kind.asc'),
       sbSelect('user_preferences',    `select=*&user_id=eq.${currentUserId}&limit=1`),
       sbSelect('scheduled_movements', 'select=*&order=created_at'),
       sbSelect('balance_adjustments', 'select=*&order=adjusted_at.desc&limit=2000'),
@@ -5705,9 +5705,19 @@ async function sbSelect(table, qs = 'select=*') {
 // pages until a short page is returned. Preserves the caller's order=
 // clause so the merged result is in the same order as a single fetch
 // would be.
+//
+// IMPORTANT: callers MUST pass an `order=` clause that includes a
+// deterministic tiebreaker (typically `,id.desc` or similar). Without
+// one, same-key rows can shuffle between offset pages and cause
+// drops/duplicates across page boundaries.
 async function selectAllPaged(table, qs = 'select=*', opts = {}) {
   const pageSize = opts.pageSize || 1000;
   const maxPages = opts.maxPages || 100; // 100k row safety cap
+  if (!/(^|&)order=/.test(qs)) {
+    // Lightweight guardrail — don't throw, just flag at the console so a
+    // future caller who forgets gets a visible reminder.
+    console.warn(`[selectAllPaged] ${table} called with no order= clause; pagination is non-deterministic`);
+  }
   const out = [];
   for (let page = 0; page < maxPages; page++) {
     const pagedQs = `${qs}&offset=${page * pageSize}&limit=${pageSize}`;
