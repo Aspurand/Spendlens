@@ -5405,16 +5405,16 @@ async function loadFromCloud() {
   try {
     const [cardsData, txsData, subsData, paysData, balsData, budsData, incData, goalsData, rulesData, histData, procData, prefsData, schedData, adjData] = await Promise.all([
       sbSelect('cards',               'select=*&order=created_at'),
-      sbSelect('transactions',        'select=*&order=tx_date.desc&limit=5000'),
+      selectAllPaged('transactions',  'select=*&order=tx_date.desc'),
       sbSelect('subscriptions',       'select=*'),
-      sbSelect('card_payments',       'select=*&order=payment_date.desc'),
+      selectAllPaged('card_payments', 'select=*&order=payment_date.desc'),
       sbSelect('card_balances',       'select=*'),
       sbSelect('budgets',             'select=*'),
       sbSelect('income_entries',      'select=*&order=income_date.desc'),
       sbSelect('savings_goals',       'select=*&order=created_at'),
       sbSelect('merchant_rules',      'select=*'),
       sbSelect('sync_history',        'select=*&order=sync_time.desc&limit=20'),
-      sbSelect('processed_emails',    'select=*'),
+      selectAllPaged('processed_emails', 'select=*'),
       sbSelect('user_preferences',    `select=*&user_id=eq.${currentUserId}&limit=1`),
       sbSelect('scheduled_movements', 'select=*&order=created_at'),
       sbSelect('balance_adjustments', 'select=*&order=adjusted_at.desc&limit=2000'),
@@ -5680,6 +5680,28 @@ async function sbDeleteEq(table, filters) {
 }
 async function sbSelect(table, qs = 'select=*') {
   return sbFetch(`${table}?${qs}`);
+}
+
+// Paged select for tables that may exceed PostgREST's 1000-row default
+// cap (transactions, card_payments, processed_emails). Walks offset
+// pages until a short page is returned. Preserves the caller's order=
+// clause so the merged result is in the same order as a single fetch
+// would be.
+async function selectAllPaged(table, qs = 'select=*', opts = {}) {
+  const pageSize = opts.pageSize || 1000;
+  const maxPages = opts.maxPages || 100; // 100k row safety cap
+  const out = [];
+  for (let page = 0; page < maxPages; page++) {
+    const pagedQs = `${qs}&offset=${page * pageSize}&limit=${pageSize}`;
+    const rows = await sbFetch(`${table}?${pagedQs}`);
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    out.push(...rows);
+    if (rows.length < pageSize) break;
+    if (page === maxPages - 1) {
+      console.warn(`[selectAllPaged] ${table} hit maxPages=${maxPages} — possible broken cursor; bailing`);
+    }
+  }
+  return out;
 }
 
 async function sbRpc(fnName, args) {
