@@ -5145,6 +5145,10 @@ function initSupabase() {
       if (session) await onSupabaseSignIn(session);
     } else if (event === 'SIGNED_OUT') {
       supabaseAccessToken = null;
+      // Same purge as signOutGoogle — covers token-expiry-driven sign-outs
+      // where the user never tapped Sign Out themselves.
+      localStorage.removeItem('spendlens_provider_token');
+      localStorage.removeItem('spendlens_token_expiry');
       localStorage.removeItem('spendlens_sb_token');
       onSupabaseSignOut();
     } else if (event === 'TOKEN_REFRESHED' && session?.provider_token) {
@@ -5389,6 +5393,13 @@ async function signInWithGoogle() {
 
 async function signOutGoogle() {
   if (supabaseClient) await supabaseClient.auth.signOut();
+  // Explicitly purge the Gmail provider token + cached Supabase access
+  // token from localStorage. supabase-js clears its own session keys, but
+  // not the spendlens_* mirror keys — leaving them behind means a stolen
+  // device could replay them until natural expiry.
+  localStorage.removeItem('spendlens_provider_token');
+  localStorage.removeItem('spendlens_token_expiry');
+  localStorage.removeItem('spendlens_sb_token');
   showSyncBar('success', '👋', 'Signed out');
 }
 
